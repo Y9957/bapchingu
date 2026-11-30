@@ -93,20 +93,25 @@ def make_post(conn):
     """테스트 전용 모집글을 만든다 (호스트 1명 + 데모 참여자 joined-1명). 끝나면 지운다."""
     created = []
 
-    def _make(capacity: int, joined: int = 1, status: str | None = None, hours_from_now: float = 24):
-        host = conn.execute(
-            "INSERT INTO users (nickname, is_demo) VALUES ('테스트호스트', true) RETURNING id"
-        ).fetchone()[0]
+    def _make(capacity: int, joined: int = 1, status: str | None = None, hours_from_now: float = 24,
+              host: str | None = None, members: list[str] | None = None):
+        """host: 호스트 user_id (없으면 새 데모 사용자). members: 호스트 외 참여자 user_id 목록."""
+        if host is None:
+            host = conn.execute(
+                "INSERT INTO users (nickname, is_demo) VALUES ('테스트호스트', true) RETURNING id"
+            ).fetchone()[0]
         match_type = "one_to_one" if capacity == 2 else "group"
         pid = conn.execute(
             """INSERT INTO posts (host_id, title, meet_at, capacity, match_type)
                VALUES (%s, '테스트 모집글', now() + make_interval(secs => %s), %s, %s) RETURNING id""",
             [host, hours_from_now * 3600, capacity, match_type],
         ).fetchone()[0]
-        members = [host] + [r[0] for r in conn.execute(
+        extra = list(members or [])
+        extra += [r[0] for r in conn.execute(
             "INSERT INTO users (nickname, is_demo) SELECT '테스트참여자', true FROM generate_series(1, %s) RETURNING id",
-            [joined - 1],
+            [max(0, joined - 1 - len(extra))],
         ).fetchall()]
+        members = [host] + extra
         for u in members:
             conn.execute("INSERT INTO participants (post_id, user_id) VALUES (%s, %s)", [pid, u])
         if status:

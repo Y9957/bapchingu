@@ -58,6 +58,7 @@ test('toAppPost: 화면이 쓰는 필드로 변환', () => {
   assert.equal(p.max, 4);
   assert.equal(p.joined, 3);
   assert.equal(p.demoRiceBase, 75);
+  assert.equal(p.hostId, 'u1');
   assert.equal(p.mine, false);
   assert.equal(p.desc, '새로운 친구와 편하게 식사하고 싶어요.');
 });

@@ -12,8 +12,9 @@
     GET /api/restaurants         맛집 목록 (지역·음식·1인 예산 필터)
     POST /api/guests             게스트 계정 만들기 -> 토큰 발급
     POST /api/posts/{post_id}/join  모집글 참여 (Authorization: Bearer <토큰>)
+    GET/POST /api/blocks, DELETE /api/blocks/{user_id}  차단 목록·차단·해제
 
-차단·평가·예약금 쓰기 API는 아직 없다 (README의 3단계 순서 참고).
+평가·예약금 쓰기 API는 아직 없다 (README의 3단계 순서 참고).
 """
 import hashlib
 import os
@@ -22,10 +23,11 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
+from uuid import UUID
 
 import psycopg
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
@@ -96,6 +98,26 @@ class GuestOut(BaseModel):
     token: str                     # 이때 한 번만 돌려준다. 서버에는 해시만 남는다
 
 
+class BlockIn(BaseModel):
+    user_id: UUID
+
+
+class BlockedUser(BaseModel):
+    user_id: str
+    nickname: str
+    emoji: str | None
+    department: str | None
+    grade: int | None
+    blocked_at: datetime
+
+
+# 나와 상대(p.host_id) 사이에 어느 방향이든 차단이 있으면 참. 파라미터: [me, me]
+# 차단은 양방향으로 숨긴다: 내가 차단한 사람의 글도, 나를 차단한 사람의 글도 보이지 않는다.
+BLOCKED_HOST = """EXISTS (SELECT 1 FROM blocks b
+    WHERE (b.user_id = %s::uuid AND b.blocked_id = p.host_id)
+       OR (b.user_id = p.host_id AND b.blocked_id = %s::uuid))"""
+
+
 def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
@@ -136,6 +158,10 @@ def create_app(database_url: str | None = None) -> FastAPI:
     app = FastAPI(title="밥친구 API", version="0.3.0", lifespan=lifespan)
 
     def get_conn(request: Request):
+        # 주의: yield 의존성의 정리 코드(여기서는 커밋)는 응답을 보낸 '뒤에' 실행될 수 있다.
+        # 그러면 클라이언트가 201을 받고 바로 다음 요청을 보냈을 때 아직 반영되지 않은 상태가 보인다
+        # (실제로 게스트 생성 직후 그 토큰이 401을 받았다). 그래서 쓰기 엔드포인트는
+        # 응답을 만들기 전에 직접 conn.commit()을 호출한다. tests/test_commit_order.py 참고.
         with request.app.state.pool.connection() as conn:
             yield conn
 
@@ -177,7 +203,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
         authorization: str | None = Header(None),
     ):
         me = _optional_user(conn, authorization)
-        where, params = [], []
+        where, params = ["NOT " + BLOCKED_HOST], [me, me]
         if status:
             where.append("p.status = %s")
             params.append(status)
@@ -193,7 +219,9 @@ def create_app(database_url: str | None = None) -> FastAPI:
     def get_post(post_id: int, conn: psycopg.Connection = Depends(get_conn),
                  authorization: str | None = Header(None)):
         me = _optional_user(conn, authorization)
-        row = conn.execute(POST_SELECT + " WHERE p.id = %s", [me, post_id]).fetchone()
+        # 차단 관계인 상대의 글은 '없는 글'과 똑같이 404로 응답한다 (차단 여부를 드러내지 않게)
+        row = conn.execute(POST_SELECT + " WHERE p.id = %s AND NOT " + BLOCKED_HOST,
+                           [me, post_id, me, me]).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="모집글을 찾을 수 없습니다")
         return _post(row)
@@ -246,6 +274,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
         ).fetchone()
         conn.execute("INSERT INTO sessions (token_hash, user_id) VALUES (%s, %s)",
                      [_hash_token(token), user["id"]])
+        conn.commit()
         return {"user_id": user["id"], "nickname": user["nickname"], "token": token}
 
     @app.post("/api/posts/{post_id}/join", response_model=Post,
@@ -266,6 +295,18 @@ def create_app(database_url: str | None = None) -> FastAPI:
             raise _error(409, "closed", "모집이 끝난 글입니다")
         if post["is_past"]:
             raise _error(409, "past", "이미 지난 약속입니다")
+        # 이미 참여한 사람(호스트 포함) 중 누구와든 차단 관계면 참여할 수 없다.
+        # 누가 누구를 차단했는지는 알려주지 않는다.
+        blocked = conn.execute(
+            """SELECT EXISTS (
+                 SELECT 1 FROM participants pa JOIN blocks b
+                   ON (b.user_id = %s::uuid AND b.blocked_id = pa.user_id)
+                   OR (b.user_id = pa.user_id AND b.blocked_id = %s::uuid)
+                 WHERE pa.post_id = %s) AS blocked""",
+            [me, me, post_id],
+        ).fetchone()["blocked"]
+        if blocked:
+            raise _error(403, "not_allowed", "이 모집글에는 참여할 수 없어요")
         try:
             with conn.transaction():  # savepoint: 실패해도 아래에서 오류 응답을 만들 수 있게
                 conn.execute("INSERT INTO participants (post_id, user_id) VALUES (%s, %s)", [post_id, me])
@@ -275,8 +316,66 @@ def create_app(database_url: str | None = None) -> FastAPI:
             if e.diag.constraint_name == "participants_capacity":
                 raise _error(409, "full", "정원이 다 찼습니다")
             raise
+        conn.commit()
         row = conn.execute(POST_SELECT + " WHERE p.id = %s", [me, post_id]).fetchone()
         return _post(row)
+
+    def require_user(conn, authorization) -> str:
+        me = current_user_id(conn, authorization)
+        if me is None:
+            raise _error(401, "login_required", "게스트 계정이 필요합니다")
+        return me
+
+    @app.get("/api/blocks", response_model=list[BlockedUser])
+    def list_blocks(conn: psycopg.Connection = Depends(get_conn), authorization: str | None = Header(None)):
+        """내가 차단한 사람 목록 (나를 차단한 사람은 알려주지 않는다)."""
+        me = require_user(conn, authorization)
+        return conn.execute(
+            """SELECT u.id::text AS user_id, u.nickname, u.emoji, u.department, u.grade,
+                      b.created_at AS blocked_at
+               FROM blocks b JOIN users u ON u.id = b.blocked_id
+               WHERE b.user_id = %s ORDER BY b.created_at DESC""",
+            [me],
+        ).fetchall()
+
+    @app.post("/api/blocks", response_model=BlockedUser, status_code=201,
+              responses={200: {"description": "이미 차단한 상대"}, 400: {}, 401: {}, 404: {}})
+    def create_block(body: BlockIn, response: Response, conn: psycopg.Connection = Depends(get_conn),
+                     authorization: str | None = Header(None)):
+        me = require_user(conn, authorization)
+        target = str(body.user_id)
+        if target == me:
+            raise _error(400, "self", "자기 자신은 차단할 수 없습니다")
+        try:
+            with conn.transaction():
+                inserted = conn.execute(
+                    """INSERT INTO blocks (user_id, blocked_id) VALUES (%s, %s)
+                       ON CONFLICT DO NOTHING RETURNING blocked_id""",
+                    [me, target],
+                ).fetchone()
+        except psycopg.errors.ForeignKeyViolation:
+            raise _error(404, "not_found", "사용자를 찾을 수 없습니다")
+        if inserted is None:
+            response.status_code = 200  # 이미 차단돼 있음 (같은 요청을 다시 보내도 결과가 같다)
+        # 차단하면 '다시 만날 친구' 목록에서도 뺀다
+        conn.execute("DELETE FROM saved_friends WHERE user_id = %s AND friend_id = %s", [me, target])
+        conn.commit()
+        return conn.execute(
+            """SELECT u.id::text AS user_id, u.nickname, u.emoji, u.department, u.grade,
+                      b.created_at AS blocked_at
+               FROM blocks b JOIN users u ON u.id = b.blocked_id
+               WHERE b.user_id = %s AND b.blocked_id = %s""",
+            [me, target],
+        ).fetchone()
+
+    @app.delete("/api/blocks/{user_id}", status_code=204, responses={401: {}})
+    def delete_block(user_id: UUID, conn: psycopg.Connection = Depends(get_conn),
+                     authorization: str | None = Header(None)):
+        """차단 해제. 차단하지 않은 상대여도 204 (같은 요청을 다시 보내도 결과가 같다)."""
+        me = require_user(conn, authorization)
+        conn.execute("DELETE FROM blocks WHERE user_id = %s AND blocked_id = %s", [me, str(user_id)])
+        conn.commit()
+        return Response(status_code=204)
 
     # 프론트엔드는 API와 같은 출처에서 제공한다 (CORS 설정 불필요).
     # API 라우트를 먼저 등록해야 /api/* 가 정적 파일에 가려지지 않는다.

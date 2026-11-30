@@ -87,6 +87,7 @@
       demoRiceBase: p.host.bapkg,
       status: p.status,
       joinedByMe: !!p.joined_by_me,
+      hostId: p.host.id, // 차단은 이 id로 한다
       mine: false,
     };
   }
