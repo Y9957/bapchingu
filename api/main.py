@@ -43,6 +43,8 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 
+from pipeline.normalize import norm_name  # 맛집 이름 비교 규칙을 수집 파이프라인과 같게 쓴다
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATABASE_URL = "postgresql://bap:bap@localhost:5432/bapchingu"
 
@@ -95,6 +97,32 @@ class Restaurant(BaseModel):
     source_url: str | None
     status: str
     votes: int
+
+
+MAX_SUGGESTIONS_PER_DAY = 5
+
+
+class SuggestionIn(BaseModel):
+    name: str = Field(min_length=1, max_length=50)
+    area: Literal["경성대 주변", "경성대·부경대역"]
+    category: Literal["한식", "일식", "중식", "양식", "분식", "고기"]
+    menu: str | None = Field(None, max_length=60)           # 대표 메뉴
+    price_krw: int | None = Field(None, gt=0, le=200_000)   # 그 메뉴 가격
+    price_per_person: bool = False                          # 1인 한 끼 가격인가 (100g·세트 아님)
+    reason: str = Field(min_length=1, max_length=180)
+
+
+class SuggestionOut(BaseModel):
+    id: int
+    name: str
+    area: str
+    category: str
+    menu: str | None
+    price_krw: int | None
+    price_per_person: bool | None
+    reason: str | None
+    status: Literal["pending", "approved", "rejected"]
+    suggested_at: datetime
 
 
 class GuestIn(BaseModel):
@@ -203,6 +231,7 @@ def _error(status_code: int, code: str, message: str) -> HTTPException:
 SERVER_EVENTS = {
     "guest_created", "post_joined", "user_blocked", "user_unblocked",
     "deposit_held", "meeting_confirmed", "meal_completed", "rating_submitted",
+    "restaurant_suggested",
 }
 # 화면이 보낼 수 있는 이벤트와, 각 이벤트가 가질 수 있는 속성 키
 CLIENT_EVENTS: dict[str, set[str]] = {
@@ -392,6 +421,59 @@ def create_app(database_url: str | None = None) -> FastAPI:
             return current_user_id(conn, authorization)
         except HTTPException:
             return None
+
+    # --- 사용자 맛집 추천 -------------------------------------------------------
+    # 추천은 status='suggested'로 들어가 앱에 바로 보이지 않는다. 5단계 수집 후보와 같은 검토 CSV
+    # (python -m pipeline review)에서 사람이 확인해 approve해야 맛집 목록에 나온다.
+    # 추천한 사람이 적은 메뉴·가격은 reported_* 칸에만 두고, 검토자가 확인한 값만 price_krw가 된다.
+
+    SUGGESTION_SELECT = """
+        SELECT id, name, area, category, reported_menu AS menu, reported_price_krw AS price_krw,
+               reported_per_person AS price_per_person, suggest_reason AS reason, suggested_at,
+               CASE status WHEN 'suggested' THEN 'pending' WHEN 'active' THEN 'approved' ELSE 'rejected' END AS status
+        FROM restaurants"""
+
+    @app.post("/api/restaurants/suggestions", response_model=SuggestionOut, status_code=201,
+              responses={401: {}, 409: {"description": "exists"}, 429: {"description": "too_many"}})
+    def suggest_restaurant(body: SuggestionIn, conn: psycopg.Connection = Depends(get_conn),
+                           authorization: str | None = Header(None)):
+        me = require_user(conn, authorization)
+        name = " ".join(body.name.split())
+        if body.price_per_person and body.price_krw is None:
+            raise _error(422, "price_required", "1인 가격이라고 표시하려면 가격을 입력해 주세요")
+        # 같은 사용자가 하루(KST)에 너무 많이 보내지 못하게 한다
+        today = conn.execute(
+            """SELECT count(*) AS n FROM restaurants WHERE suggested_by = %s
+               AND suggested_at >= date_trunc('day', now() AT TIME ZONE 'Asia/Seoul') AT TIME ZONE 'Asia/Seoul'""",
+            [me]).fetchone()["n"]
+        if today >= MAX_SUGGESTIONS_PER_DAY:
+            raise _error(429, "too_many", f"맛집 추천은 하루 {MAX_SUGGESTIONS_PER_DAY}곳까지 할 수 있어요")
+        # 공백·기호·대소문자만 다른 같은 이름이 있으면 받지 않는다 (지역과 상관없이)
+        key = norm_name(name)
+        for row in conn.execute("SELECT name, status FROM restaurants"):
+            if norm_name(row["name"]) == key:
+                msg = {"active": "이미 맛집 목록에 있는 식당이에요",
+                       "suggested": "이미 추천돼서 확인을 기다리는 식당이에요"}.get(row["status"], "검토에서 제외된 식당이에요")
+                raise _error(409, "exists", msg)
+        row = conn.execute(
+            """INSERT INTO restaurants (source_key, name, area, category, status, collected_at,
+                                        suggested_by, suggested_at, suggest_reason,
+                                        reported_menu, reported_price_krw, reported_per_person)
+               VALUES ('user:' || gen_random_uuid(), %s, %s, %s, 'suggested', now(), %s, now(), %s, %s, %s, %s)
+               RETURNING id""",
+            [name, body.area, body.category, me, body.reason.strip(), (body.menu or "").strip() or None,
+             body.price_krw, body.price_per_person]).fetchone()
+        log_event(conn, "restaurant_suggested", me, None,
+                  {"category": body.category, "has_price": body.price_krw is not None})
+        result = conn.execute(SUGGESTION_SELECT + " WHERE id = %s", [row["id"]]).fetchone()
+        conn.commit()
+        return result
+
+    @app.get("/api/me/suggestions", response_model=list[SuggestionOut])
+    def my_suggestions(conn: psycopg.Connection = Depends(get_conn), authorization: str | None = Header(None)):
+        me = require_user(conn, authorization)
+        return conn.execute(SUGGESTION_SELECT + " WHERE suggested_by = %s ORDER BY suggested_at DESC, id DESC",
+                            [me]).fetchall()
 
     # --- 쓰기 (3단계) --------------------------------------------------------
 

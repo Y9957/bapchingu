@@ -63,6 +63,13 @@ CREATE TABLE restaurants (
   lng             DOUBLE PRECISION,
   lat             DOUBLE PRECISION,
   last_seen_at    TIMESTAMPTZ,               -- 마지막 수집에서 카카오 검색 결과에 있었던 시각
+  -- 사용자 추천: 추천한 사람이 적은 값은 따로 둔다. 검토하는 사람이 확인해야 menu/price_krw로 옮겨진다
+  suggested_by        UUID REFERENCES users(id) ON DELETE SET NULL,
+  suggested_at        TIMESTAMPTZ,
+  suggest_reason      TEXT,
+  reported_menu       TEXT,
+  reported_price_krw  INTEGER CHECK (reported_price_krw > 0),
+  reported_per_person BOOLEAN,
   UNIQUE (name, area)
 );
 

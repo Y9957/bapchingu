@@ -21,7 +21,10 @@ from . import config
 from .normalize import norm_name
 
 COLUMNS = ["id", "action", "name", "area", "category", "menu", "price_krw", "price_per_person",
+           "source", "reported_menu", "reported_price_krw", "reported_per_person", "reason",
            "address", "place_url", "possible_duplicate"]
+# reported_*와 reason은 사용자가 추천하며 적은 값이다 (참고용, apply에서 읽지 않음).
+# 확인한 값만 menu·price_krw·price_per_person 칸에 옮겨 적는다. 그래야 '가격 확인됨'이 사람 확인을 뜻한다.
 
 
 class ReviewError(ValueError):
@@ -38,9 +41,11 @@ def export_rows(conn: psycopg.Connection) -> list[dict]:
     others = conn.execute(
         "SELECT id, name FROM restaurants WHERE status IN ('active', 'closed') ORDER BY id").fetchall()
     rows = []
-    for rid, name, area, category, address, url in conn.execute(
-            """SELECT id, name, area, category, address, source_url FROM restaurants
-               WHERE status = 'suggested' ORDER BY id"""):
+    for (rid, name, area, category, address, url, by_user, r_menu, r_price, r_pp, reason) in conn.execute(
+            """SELECT id, name, area, category, address, source_url, suggested_by IS NOT NULL,
+                      reported_menu, reported_price_krw, reported_per_person, suggest_reason
+               FROM restaurants WHERE status = 'suggested'
+               ORDER BY suggested_by IS NULL, id"""):  # 사용자 추천을 위에
         key = _first_token(name)
         # 상호 첫 단어가 같으면 같은 가게일 수 있다 ('알천 대연동' vs '알천'). 판단은 사람이 한다.
         dup = []
@@ -49,7 +54,11 @@ def export_rows(conn: psycopg.Connection) -> list[dict]:
             if min(len(key), len(other)) >= 2 and (key.startswith(other) or other.startswith(key)):
                 dup.append(f"{oid}:{oname}")
         rows.append({"id": rid, "action": "", "name": name, "area": area, "category": category,
-                     "menu": "", "price_krw": "", "price_per_person": "", "address": address or "",
+                     "menu": "", "price_krw": "", "price_per_person": "",
+                     "source": "사용자 추천" if by_user else "카카오 수집",
+                     "reported_menu": r_menu or "", "reported_price_krw": r_price or "",
+                     "reported_per_person": {True: "Y", False: "N"}.get(r_pp, ""), "reason": reason or "",
+                     "address": address or "",
                      "place_url": url or "", "possible_duplicate": " | ".join(dup)})
     return rows
 
