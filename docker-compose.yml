@@ -1,0 +1,18 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: bap
+      POSTGRES_PASSWORD: bap
+      POSTGRES_DB: bapchingu
+      TZ: Asia/Seoul
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # SQL 파일을 컨테이너 안에서 psql -f 로 실행하기 위해 연결한다.
+      # (Windows PowerShell 5.1은 '< 파일' 입력 리디렉션을 지원하지 않는다)
+      - ./db:/db:ro
+
+volumes:
+  pgdata:

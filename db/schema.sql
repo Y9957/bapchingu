@@ -1,0 +1,162 @@
+-- 밥친구 서비스 DB 스키마 (PostgreSQL 16)
+-- 외래키가 가리키는 테이블이 먼저 만들어지도록 순서를 맞췄다.
+-- 다시 실행해도 되도록 맨 위에서 전부 지운다. (개발용)
+
+DROP TABLE IF EXISTS feedback, restaurant_votes, saved_friends, reports, blocks,
+  ratings, messages, appointments, participants, posts, free_slots, restaurants, users CASCADE;
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;  -- gen_random_uuid()
+
+-- 1. 사람 ---------------------------------------------------------------
+-- 현재 앱은 '이름 · 학과' 문자열로 사람을 구분해서 동명이인이 섞인다.
+-- UUID 기본키로 바꿔 차단·평가·신고가 정확한 사람에게 걸리게 한다.
+CREATE TABLE users (
+  id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  email        TEXT UNIQUE,                 -- 학교 이메일 (데모 사용자는 NULL)
+  nickname     TEXT NOT NULL,
+  emoji        TEXT,
+  department   TEXT,
+  grade        SMALLINT CHECK (grade BETWEEN 1 AND 6),
+  bapkg        SMALLINT NOT NULL DEFAULT 50 CHECK (bapkg BETWEEN 0 AND 100),
+  is_demo      BOOLEAN NOT NULL DEFAULT false,
+  verified_at  TIMESTAMPTZ,                 -- NULL이면 학교 인증 전
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE free_slots (
+  user_id  UUID REFERENCES users(id) ON DELETE CASCADE,
+  weekday  SMALLINT CHECK (weekday BETWEEN 1 AND 5),  -- ISO 요일, 1 = 월
+  hour     SMALLINT CHECK (hour BETWEEN 11 AND 15),
+  PRIMARY KEY (user_id, weekday, hour)
+);
+
+-- 2. 맛집 ---------------------------------------------------------------
+CREATE TABLE restaurants (
+  id              BIGSERIAL PRIMARY KEY,
+  source_key      TEXT UNIQUE,               -- 원본 데이터의 id (예: real-1). 재적재 시 기준
+  name            TEXT NOT NULL,
+  area            TEXT NOT NULL,
+  category        TEXT NOT NULL,
+  menu            TEXT,
+  price_krw       INTEGER CHECK (price_krw > 0),  -- 확인 못 하면 NULL (0이 아님)
+  price_verified  BOOLEAN NOT NULL DEFAULT false,
+  -- 가격이 1인 한 끼 기준인가. '삼겹살 100g', '2인 세트' 가격은 false라서 예산 필터에서 빠진다.
+  price_per_person BOOLEAN NOT NULL DEFAULT false,
+  source_url      TEXT,
+  status          TEXT NOT NULL DEFAULT 'active'
+                  CHECK (status IN ('active', 'suggested', 'closed')),
+  collected_at    TIMESTAMPTZ,
+  UNIQUE (name, area)
+);
+
+-- 3. 모집과 참여 ---------------------------------------------------------
+CREATE TABLE posts (
+  id             BIGSERIAL PRIMARY KEY,
+  host_id        UUID NOT NULL REFERENCES users(id),
+  title          TEXT NOT NULL,
+  description    TEXT,
+  restaurant_id  BIGINT REFERENCES restaurants(id),
+  place_text     TEXT,                       -- 식당을 고르지 않았을 때의 자유 입력
+  meet_at        TIMESTAMPTZ NOT NULL,       -- '오늘'·'내일' 같은 상대 표현 대신 절대 시각
+  capacity       SMALLINT NOT NULL CHECK (capacity BETWEEN 2 AND 8),
+  match_type     TEXT NOT NULL CHECK (match_type IN ('one_to_one', 'group')),
+  status         TEXT NOT NULL DEFAULT 'open'
+                 CHECK (status IN ('open', 'full', 'closed', 'cancelled')),
+  topics         TEXT[] NOT NULL DEFAULT '{}',
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK (match_type <> 'one_to_one' OR capacity = 2)
+);
+CREATE INDEX posts_open_meet_at ON posts (meet_at) WHERE status = 'open';
+
+-- 참여 인원은 숫자로 저장하지 않고 이 테이블의 행 수로 계산한다.
+-- 복합 기본키가 같은 사람의 중복 참여를 막는다.
+CREATE TABLE participants (
+  post_id    BIGINT REFERENCES posts(id) ON DELETE CASCADE,
+  user_id    UUID REFERENCES users(id),
+  joined_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (post_id, user_id)
+);
+
+-- 예약금 예치, 확정, 식사 완료를 상태 하나로 관리한다 (상태 머신).
+CREATE TABLE appointments (
+  post_id         BIGINT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
+  status          TEXT NOT NULL DEFAULT 'pending_deposit'
+                  CHECK (status IN ('pending_deposit', 'confirmed', 'completed', 'no_show', 'cancelled')),
+  deposit_amount  INTEGER NOT NULL DEFAULT 3000,
+  confirmed_at    TIMESTAMPTZ,
+  completed_at    TIMESTAMPTZ,
+  CHECK (status <> 'completed' OR completed_at IS NOT NULL)
+);
+
+CREATE TABLE messages (
+  id         BIGSERIAL PRIMARY KEY,
+  post_id    BIGINT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+  sender_id  UUID NOT NULL REFERENCES users(id),
+  body       TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 1000),
+  sent_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX messages_post_time ON messages (post_id, sent_at);
+
+-- 4. 평가와 안전 ---------------------------------------------------------
+-- 현재 앱은 모집글 단위로 평가해서 그룹 식사에서 호스트만 평가된다.
+-- (약속, 평가자, 평가 대상) 단위로 바꾸고, 기본키로 '한 약속당 1회'를 강제한다.
+CREATE TABLE ratings (
+  post_id     BIGINT REFERENCES appointments(post_id) ON DELETE CASCADE,
+  rater_id    UUID REFERENCES users(id),
+  ratee_id    UUID REFERENCES users(id),
+  delta       SMALLINT NOT NULL CHECK (delta IN (-3, 0, 3)),
+  status      TEXT NOT NULL CHECK (status IN ('applied', 'pending_review', 'appealed', 'rejected')),
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (post_id, rater_id, ratee_id),
+  CHECK (rater_id <> ratee_id)
+);
+
+CREATE TABLE blocks (
+  user_id     UUID REFERENCES users(id) ON DELETE CASCADE,
+  blocked_id  UUID REFERENCES users(id) ON DELETE CASCADE,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, blocked_id),
+  CHECK (user_id <> blocked_id)
+);
+
+CREATE TABLE reports (
+  id           BIGSERIAL PRIMARY KEY,
+  reporter_id  UUID NOT NULL REFERENCES users(id),
+  target_id    UUID NOT NULL REFERENCES users(id),
+  post_id      BIGINT REFERENCES posts(id),
+  kind         TEXT NOT NULL,
+  detail       TEXT CHECK (length(detail) <= 280),
+  status       TEXT NOT NULL DEFAULT 'received',
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 5. 기타 ---------------------------------------------------------------
+CREATE TABLE saved_friends (
+  user_id    UUID REFERENCES users(id) ON DELETE CASCADE,
+  friend_id  UUID REFERENCES users(id) ON DELETE CASCADE,
+  note       TEXT,
+  PRIMARY KEY (user_id, friend_id)
+);
+
+CREATE TABLE restaurant_votes (
+  restaurant_id  BIGINT REFERENCES restaurants(id) ON DELETE CASCADE,
+  user_id        UUID REFERENCES users(id) ON DELETE CASCADE,
+  PRIMARY KEY (restaurant_id, user_id)
+);
+
+CREATE TABLE feedback (
+  id           BIGSERIAL PRIMARY KEY,
+  user_id      UUID REFERENCES users(id),
+  app_version  TEXT NOT NULL,
+  ease         SMALLINT CHECK (ease BETWEEN 1 AND 5),
+  intent       TEXT,
+  good         TEXT,
+  bad          TEXT,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 조회용 뷰: 참여 인원은 계산해서 보여준다.
+CREATE VIEW post_summary AS
+SELECT p.*,
+       (SELECT count(*) FROM participants pa WHERE pa.post_id = p.id) AS joined
+FROM posts p;

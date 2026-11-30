@@ -1,0 +1,44 @@
+id,name,area,food,menu,price,priceVerified,budgetEligible,source,votes
+real-1,영진돼지국밥 경성부경점,경성대 주변,한식,따로국밥,10000,True,True,https://www.diningcode.com/list.dc?query=%EC%98%81%EC%A7%84%EB%8F%BC%EC%A7%80%EA%B5%AD%EB%B0%A5%20%EA%B2%BD%EC%84%B1%EB%B6%80%EA%B2%BD%EC%A0%90,2
+real-2,알천 대연동,경성대·부경대역,한식,메뉴 가격 확인 필요,,False,False,https://www.diningcode.com/list.dc?query=%EB%B6%80%EA%B2%BD%EB%8C%80%EA%B2%BD%EC%84%B1%EB%8C%80,6
+real-3,거창맷돌순두부,경성대 주변,한식,맷돌순두부,10000,True,True,https://www.diningcode.com/profile.php?rid=tAQXIsRkZslu,10
+real-4,1953형제돼지국밥 본점,경성대·부경대역,한식,맑은 돼지국밥,10000,True,True,https://www.diningcode.com/profile.php?rid=IAO59nVG5cfX,3
+real-5,우갑년부대찌개,경성대 주변,한식,부대찌개,10500,True,True,https://www.tabling.co.kr/place/68c7eca3919474fb3e532332,7
+real-6,금수돼지국밥 경성부경대점,경성대·부경대역,한식,돼지국밥,9500,True,True,https://www.diningcode.com/profile.php?rid=7n9MYKrGZ0MW,11
+real-7,등촌샤브칼국수 대연점,경성대 주변,한식,얼큰버섯칼국수,10000,True,True,https://www.diningcode.com/profile.php?rid=WfAcAoaoO6ka,4
+real-8,이학수 한옥집김치찜 본점,경성대·부경대역,한식,김치찜,12000,True,True,https://www.diningcode.com/profile.php?rid=IgTbSUcL8OEo,8
+real-9,겐로쿠우동 경성대,경성대 주변,일식,니꾸 우동,10000,True,True,https://www.diningcode.com/profile.php?rid=dqMVL0Ni3qPX,10
+real-10,코이요스시 경성대,경성대·부경대역,일식,코이요모듬 11p,11000,True,True,https://www.daangn.com/kr/local-profile/%EC%BD%94%EC%9D%B4%EC%9A%94%EC%8A%A4%EC%8B%9C-imjmpdpeqwe7/,3
+real-11,코코노카,경성대 주변,일식,메뉴·가격 변동 가능 · 방문 전 공식 안내 확인,,False,False,https://www.diningcode.com/list.dc?query=%EB%B6%80%EA%B2%BD%EB%8C%80%EA%B2%BD%EC%84%B1%EB%8C%80,7
+real-12,면식당 부경대점,경성대·부경대역,일식,마제소바,9400,True,True,https://www.diningcode.com/profile.php?rid=rD7e9zf2CkfD,11
+real-13,유일한식탁 경성대,경성대 주변,일식,등심돈까스,11000,True,True,https://www.diningcode.com/profile.php?rid=7BoVo0ApjE9a,4
+real-14,쿠우쿠우 골드 부산경성대점,경성대·부경대역,일식,평일 점심 뷔페,28900,True,True,https://www.qooqoo.co.kr/bbs/board.php?bo_table=storeship&page=3&wr_id=141,8
+real-15,호르몬치치 부산대연점,경성대 주변,일식,타베호다이 A코스,19800,True,True,https://www.daangn.com/kr/local-profile/%ED%98%B8%EB%A5%B4%EB%AA%AC%EC%B9%98%EC%B9%98-%EB%8C%80%EC%97%B0%EC%A0%90-er4uk95uo8xq/,12
+real-16,다다우동 대연동,경성대·부경대역,일식,다다우동,7000,True,True,https://www.tabling.co.kr/place/677cc8bb66de5f0698778108,5
+real-17,중찬 경성대본점,경성대 주변,중식,중찬 짜장면,6500,True,True,https://www.diningcode.com/profile.php?rid=8IUPQwn25Kvd,7
+real-18,중남해 부경대,경성대·부경대역,중식,새우볶음밥,7000,True,True,https://www.diningcode.com/profile.php?rid=36RQs7pltYjj,11
+real-19,삼오반점,경성대 주변,중식,짜장면,7000,True,True,https://www.diningcode.com/profile.php?rid=2mLgP9PPCQxv,4
+real-20,상해중국관,경성대·부경대역,중식,메뉴 가격 확인 필요,,False,False,https://www.diningcode.com/list.dc?query=%EA%B2%BD%EC%84%B1%EB%8C%80+%EC%A4%91%EC%8B%9D,8
+real-21,하오하오반점,경성대 주변,중식,짜장면,7000,True,True,https://www.diningcode.com/profile.php?rid=CZErfWZNfc3O,12
+real-22,수반점 대연동,경성대·부경대역,중식,볶음밥,9500,True,True,https://www.diningcode.com/profile.php?rid=8o3VOKs57SW6,5
+real-24,창춘마라면관&마라탕,경성대·부경대역,중식,메뉴 가격 확인 필요,,False,False,https://www.diningcode.com/list.dc?query=%EA%B2%BD%EC%84%B1%EB%8C%80+%EC%A4%91%EC%8B%9D,2
+real-25,해쉬 경성대부경대점,경성대 주변,양식,매운 소이목살스파게티,15500,True,True,https://www.diningcode.com/profile.php?rid=AVXk1EJWOpef,4
+real-26,on the yard 경성대,경성대·부경대역,양식,베이컨 크림파스타,11000,True,True,https://www.diningcode.com/profile.php?rid=4ncNYRXoiTs9,8
+real-27,오일리 부경대,경성대 주변,양식,알리오 올리오,11000,True,True,https://www.diningcode.com/profile.php?rid=fk5Rbwri3SP1,12
+real-28,텐달러 스테이크 앤 파스타 대연본점,경성대·부경대역,양식,10달러 스테이크 200g,14900,True,True,https://www.diningcode.com/profile.php?rid=55b14B7FJzUW,5
+real-30,미국할매 대연본점,경성대·부경대역,양식,명란크림파스타,14000,True,True,https://www.diningcode.com/profile.php?rid=8ZbDv5ssglGc,2
+real-31,이층집564-9,경성대 주변,양식,등심돈까스,12500,True,True,https://www.diningcode.com/profile.php?rid=iKdzHUiugyb2,6
+real-32,홍익돈까스 부산대연점,경성대·부경대역,양식,홍익돈까스,14000,True,True,https://www.diningcode.com/profile.php?rid=Y6aowHnXB2Cn,10
+real-33,빨봉분식 경성대점,경성대 주변,분식,빨봉떡볶이,6500,True,True,https://www.tabling.co.kr/place/677ccd5d66de5f069880e8c2,12
+real-34,도리마리 경성대부경대점,경성대·부경대역,분식,도리마리김밥,4300,True,True,https://www.tabling.co.kr/place/677cd7b366de5f0698933682,5
+real-35,정우식당 경성대부경대,경성대 주변,분식,김치볶음밥,5500,True,True,https://www.diningcode.com/profile.php?rid=ybjAvxcQ0Y6J,9
+real-36,바사케 경성대,경성대·부경대역,분식,떡볶이 1인분,8000,True,True,https://www.diningcode.com/profile.php?rid=WvJ7dezBoXRF,2
+real-38,응큼떡볶이 경성대점,경성대·부경대역,분식,오리지널 떡볶이 1.6인분,8900,True,False,https://www.diningcode.com/profile.php?rid=GdUOhkLGHPqq,10
+real-39,스텔라떡볶이 부산경성대부경대점,경성대 주변,분식,스텔라 떡볶이,8500,True,False,https://www.daangn.com/kr/local-profile/%EC%8A%A4%ED%85%94%EB%9D%BC%EB%96%A1%EB%B3%B6%EC%9D%B4-%EB%B6%80%EC%82%B0%EA%B2%BD%EC%84%B1%EB%8C%80%EB%B6%80%EA%B2%BD%EB%8C%80%EC%A0%90-ozrswocw2e4p/,3
+real-41,더금동 부산본점,경성대 주변,고기,육즙가득 삼겹살 100g,10000,True,False,https://www.diningcode.com/profile.php?rid=MMbeNslCGO3W,9
+real-42,완벌집 경성대본점,경성대·부경대역,고기,완벌 한판 2인,37500,True,False,https://www.diningcode.com/profile.php?rid=oNm9UpiD1YgQ,2
+real-44,바른돼지 경성대부경대본점,경성대·부경대역,고기,시그니처 삼껍세트,45000,True,False,https://xn--299ayyj02d.com/%EB%A7%A4%EC%9E%A5/%EB%B0%94%EB%A5%B8%EB%8F%BC%EC%A7%80-%EA%B2%BD%EC%84%B1%EB%8C%80%EB%B6%80%EA%B2%BD%EB%8C%80%EB%B3%B8%EC%A0%90,10
+real-45,숯불애 경성대,경성대 주변,고기,생삼겹살 130g,9900,True,False,https://xn--299ayyj02d.com/%EB%A7%A4%EC%9E%A5/%EC%88%AF%EB%B6%88%EC%95%A0,3
+real-46,길목화로 경성대,경성대·부경대역,고기,통 오겹살 100g,10000,True,False,https://www.diningcode.com/profile.php?rid=5wByHNKeXyFY,7
+real-47,연막창 경성대부경대점,경성대 주변,고기,초벌연막창 200g,12000,True,False,https://www.diningcode.com/profile.php?rid=mcYt3PsY1v80,11
+real-48,풍년곱창 경성대,경성대·부경대역,고기,곱창구이,11000,True,False,https://www.diningcode.com/profile.php?rid=qrkpwoeCOCyy,4
