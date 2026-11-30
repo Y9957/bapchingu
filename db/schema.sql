@@ -3,7 +3,7 @@
 -- 다시 실행해도 되도록 맨 위에서 전부 지운다. (개발용)
 
 DROP TABLE IF EXISTS feedback, restaurant_votes, saved_friends, reports, blocks,
-  ratings, messages, appointments, participants, posts, free_slots, restaurants, sessions, users CASCADE;
+  ratings, messages, deposits, appointments, participants, posts, free_slots, restaurants, sessions, users CASCADE;
 DROP FUNCTION IF EXISTS enforce_capacity() CASCADE;
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;  -- gen_random_uuid()
@@ -123,6 +123,20 @@ CREATE TABLE appointments (
   confirmed_at    TIMESTAMPTZ,
   completed_at    TIMESTAMPTZ,
   CHECK (status <> 'completed' OR completed_at IS NOT NULL)
+);
+
+-- 예약금 (3단계). 참여자마다 한 줄. 실제 결제는 연결하지 않고 예치·반환 '기록'만 남긴다.
+-- 외래키가 participants를 가리키므로 그 약속의 참여자만 예치할 수 있다 (DB가 강제).
+CREATE TABLE deposits (
+  post_id      BIGINT,
+  user_id      UUID,
+  amount       INTEGER NOT NULL CHECK (amount > 0),
+  status       TEXT NOT NULL DEFAULT 'held' CHECK (status IN ('held', 'returned', 'forfeited')),
+  held_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  returned_at  TIMESTAMPTZ,
+  PRIMARY KEY (post_id, user_id),
+  FOREIGN KEY (post_id, user_id) REFERENCES participants (post_id, user_id) ON DELETE CASCADE,
+  CHECK (status <> 'returned' OR returned_at IS NOT NULL)
 );
 
 CREATE TABLE messages (

@@ -66,9 +66,10 @@ def test_load_seed_is_idempotent(db_url):
     import load_seed
 
     count = "SELECT (SELECT count(*) FROM posts), (SELECT count(*) FROM participants), " \
-            "(SELECT count(*) FROM restaurants), (SELECT count(*) FROM users WHERE is_demo)"
+            "(SELECT count(*) FROM restaurants), (SELECT count(*) FROM users WHERE is_demo), "             "(SELECT count(*) FROM deposits d JOIN users u ON u.id = d.user_id WHERE u.is_demo)"
     with psycopg.connect(db_url) as c:
         before = c.execute(count).fetchone()
         load_seed.load(c, BASE_DATE)
         after = c.execute(count).fetchone()
-    assert before == after == (80, 165, 43, 89)
+    # 데모 참여자 165명분 예약금도 예치 상태로 들어가고, 다시 적재해도 중복되지 않는다
+    assert before == after == (80, 165, 43, 89, 165)

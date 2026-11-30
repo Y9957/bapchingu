@@ -7,10 +7,11 @@ from test_join import auth, guest
 
 
 @pytest.fixture
-def meal(client, make_post):
-    """2시간 전에 끝난 약속: 데모 호스트 + 게스트 a, b가 참여."""
+def meal(client, make_post, confirm_in_db):
+    """2시간 전에 끝난, 모두 예치하고 확정된 약속: 데모 호스트 + 게스트 a, b가 참여."""
     a, b = guest(client, "가"), guest(client, "나")
     pid = make_post(capacity=4, joined=3, members=[a["user_id"], b["user_id"]], hours_from_now=-2)
+    confirm_in_db(pid)
     host = client.get(f"/api/posts/{pid}").json()["host"]["id"]
     return {"pid": pid, "a": a, "b": b, "host": host}
 
@@ -40,18 +41,20 @@ def test_me(client):
 def test_my_meals_lists_past_meals_with_other_members(client, meal):
     meals = client.get("/api/me/meals", headers=auth(meal["a"])).json()
     m = next(x for x in meals if x["post"]["id"] == meal["pid"])
-    assert m["appointment_status"] is None and m["completed_at"] is None
+    assert m["is_past"] is True
+    assert m["appointment_status"] == "confirmed" and m["completed_at"] is None
     ids = {x["user_id"] for x in m["members"]}
     assert ids == {meal["host"], meal["b"]["user_id"]}  # 나는 빠진다
     assert all(x["my_score"] is None for x in m["members"])
 
 
-def test_my_meals_excludes_future_and_others(client, make_post):
+def test_my_meals_includes_upcoming_but_not_others(client, make_post):
     g = guest(client)
     future = make_post(capacity=4, members=[g["user_id"]], joined=2, hours_from_now=5)
     not_mine = make_post(capacity=4, hours_from_now=-2)
-    ids = {m["post"]["id"] for m in client.get("/api/me/meals", headers=auth(g)).json()}
-    assert future not in ids and not_mine not in ids
+    meals = {m["post"]["id"]: m for m in client.get("/api/me/meals", headers=auth(g)).json()}
+    assert meals[future]["is_past"] is False   # 앞으로의 약속도 예치·확정 상태를 위해 함께 준다
+    assert not_mine not in meals
 
 
 # --- 식사 완료 -----------------------------------------------------------------------
@@ -74,6 +77,22 @@ def test_cannot_complete_before_meet_time(client, make_post):
     pid = make_post(capacity=4, members=[g["user_id"]], joined=2, hours_from_now=3)
     r = complete(client, pid, g)
     assert r.status_code == 409 and r.json()["detail"]["code"] == "not_yet"
+
+
+def test_cannot_complete_unconfirmed_meal(client, make_post):
+    """예약금 예치·확정 없이 시간만 지난 약속은 식사 완료를 확인할 수 없다."""
+    g = guest(client)
+    pid = make_post(capacity=4, members=[g["user_id"]], joined=2, hours_from_now=-1)
+    r = complete(client, pid, g)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "not_confirmed"
+
+
+def test_complete_returns_deposits(client, meal, conn):
+    complete(client, meal["pid"], meal["a"])
+    conn.rollback()
+    rows = conn.execute("SELECT status, returned_at IS NOT NULL FROM deposits WHERE post_id = %s",
+                        [meal["pid"]]).fetchall()
+    assert len(rows) == 3 and all(r == ("returned", True) for r in rows)
 
 
 def test_cannot_complete_alone(client, make_post):

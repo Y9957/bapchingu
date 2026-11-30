@@ -122,13 +122,17 @@
     return [...mine, ...apiPosts.map((raw) => toAppPost(raw, now))];
   }
 
-  /** GET /api/me/meals 항목 -> 화면용 지난 약속 (모집글 모양 + 식사 완료 여부 + 함께 먹은 사람) */
+  /** GET /api/me/meals 항목 -> 화면용 내 약속 (모집글 모양 + 예약금·확정·식사 완료 상태 + 함께 먹은 사람) */
   function toAppMeal(m, now) {
     return {
       ...toAppPost(m.post, now),
-      past: true,
+      past: m.is_past !== false,
       meal: {
+        status: m.appointment_status || null, // null / pending_deposit / confirmed / completed
+        confirmed: m.appointment_status === 'confirmed' || m.appointment_status === 'completed',
         completed: m.appointment_status === 'completed',
+        myDeposit: m.my_deposit || null,
+        depositsHeld: m.deposits_held || 0,
         members: (m.members || []).map((u) => ({
           userId: u.user_id,
           nickname: u.nickname,
@@ -142,10 +146,15 @@
     };
   }
 
+  /** 지금 참여할 수 있는 글인가. 확정돼 모집이 끝난(closed) 글은 자리가 남아도 참여할 수 없다. */
+  function isOpen(p) {
+    return p.joined < p.max && (!p.status || p.status === 'open');
+  }
+
   /** 내가 참여한 글 id 목록 = 서버가 joined_by_me로 알려준 글 */
   function matchesFrom(apiPosts) {
     return apiPosts.filter((p) => p.joined_by_me).map((p) => p.id);
   }
 
-  return { kstParts, dayLabel, slotOf, meetAtFromForm, toAppPost, toAppRestaurant, mergePosts, matchesFrom, toAppMeal };
+  return { kstParts, dayLabel, slotOf, meetAtFromForm, toAppPost, toAppRestaurant, mergePosts, matchesFrom, toAppMeal, isOpen };
 });

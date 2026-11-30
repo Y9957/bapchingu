@@ -126,3 +126,19 @@ def make_post(conn):
         conn.execute("DELETE FROM posts WHERE id = %s", [pid])
     conn.execute("DELETE FROM users WHERE nickname IN ('테스트호스트', '테스트참여자')")
     conn.commit()
+
+
+@pytest.fixture
+def confirm_in_db(conn):
+    """지난 약속을 '모두 예치하고 확정된' 상태로 만든다 (약속 전에 확정한 것과 같은 상태).
+
+    예치·확정 API는 약속 시각 전에만 되므로, 이미 지난 약속을 테스트하려면 DB에 직접 상태를 만든다.
+    """
+    def _confirm(pid: int):
+        conn.execute("INSERT INTO appointments (post_id, status, confirmed_at) VALUES (%s, 'confirmed', now())",
+                     [pid])
+        conn.execute("""INSERT INTO deposits (post_id, user_id, amount)
+                        SELECT post_id, user_id, 3000 FROM participants WHERE post_id = %s""", [pid])
+        conn.execute("UPDATE posts SET status = 'closed' WHERE id = %s", [pid])
+        conn.commit()
+    return _confirm

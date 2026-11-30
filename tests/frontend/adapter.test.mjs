@@ -148,3 +148,23 @@ test('toAppMeal: 지난 약속 = 모집글 모양 + 식사 완료 여부 + 함�
   ]);
   assert.equal(A.toAppMeal({ post: apiPost(), appointment_status: null, members: [] }, NOW).meal.completed, false);
 });
+
+test('toAppMeal: 앞으로의 약속은 예약금·확정 상태를 담는다', () => {
+  const m = A.toAppMeal({
+    post: apiPost({ id: 6, status: 'open' }), is_past: false,
+    appointment_status: 'pending_deposit', completed_at: null, my_deposit: 'held', deposits_held: 1, members: [],
+  }, NOW);
+  assert.equal(m.past, false);
+  assert.deepEqual([m.meal.status, m.meal.confirmed, m.meal.completed, m.meal.myDeposit, m.meal.depositsHeld],
+    ['pending_deposit', false, false, 'held', 1]);
+  const c = A.toAppMeal({ post: apiPost(), is_past: false, appointment_status: 'confirmed', members: [] }, NOW);
+  assert.equal(c.meal.confirmed, true);
+  assert.equal(c.meal.myDeposit, null);
+});
+
+test('isOpen: 자리가 있고 모집 중일 때만 참여 가능 (확정된 글은 자리가 남아도 불가)', () => {
+  assert.equal(A.isOpen({ joined: 2, max: 4, status: 'open' }), true);
+  assert.equal(A.isOpen({ joined: 4, max: 4, status: 'full' }), false);
+  assert.equal(A.isOpen({ joined: 2, max: 4, status: 'closed' }), false);
+  assert.equal(A.isOpen({ joined: 1, max: 2, mine: true }), true); // 이 기기에서 만든 글은 status가 없다
+});

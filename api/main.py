@@ -14,16 +14,16 @@
     POST /api/posts/{post_id}/join  모집글 참여 (Authorization: Bearer <토큰>)
     GET/POST /api/blocks, DELETE /api/blocks/{user_id}  차단 목록·차단·해제
     GET /api/me, GET /api/me/meals                  내 정보, 내가 참여한 지난 약속
-    POST /api/posts/{post_id}/complete              식사 완료 확인
+    POST /api/posts/{post_id}/deposit               예약금 예치 (기록만, 실제 결제 없음)
+    POST /api/posts/{post_id}/confirm               모두 예치하면 약속 확정
+    POST /api/posts/{post_id}/complete              식사 완료 확인 (확정된 약속만) -> 예약금 반환
     POST /api/posts/{post_id}/ratings               함께 식사한 사람 평가
-
-예약금·확정 쓰기 API는 아직 없다 (README의 3단계 순서 참고).
 """
 import hashlib
 import os
 import secrets
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
@@ -138,11 +138,26 @@ class MealMember(BaseModel):
     my_rating_status: str | None    # applied / pending_review
 
 
+DepositStatus = Literal["held", "returned", "forfeited"]
+
+
 class Meal(BaseModel):
     post: Post
-    appointment_status: str | None  # null이면 아직 식사 완료 확인 전
+    is_past: bool                   # 약속 시각이 지났는가
+    appointment_status: str | None  # null: 아무도 예치 전 / pending_deposit / confirmed / completed
     completed_at: datetime | None
+    my_deposit: DepositStatus | None
+    deposits_held: int              # 예치 중인 사람 수 (확정하려면 참여 인원과 같아야 한다)
     members: list[MealMember]       # 나를 뺀 같은 약속 참여자
+
+
+class DepositSummary(BaseModel):
+    post_id: int
+    appointment_status: str
+    my_deposit: DepositStatus | None
+    deposits_held: int
+    joined: int
+    amount: int
 
 
 class RatingIn(BaseModel):
@@ -256,7 +271,10 @@ def create_app(database_url: str | None = None) -> FastAPI:
             where.append("p.status = %s")
             params.append(status)
         else:
-            where.append("p.status IN ('open', 'full')")
+            # 확정된 약속은 모집이 끝나 closed가 되지만, 참여자에게는 내 약속으로 계속 보여야 한다
+            where.append("""(p.status IN ('open', 'full') OR (p.status = 'closed' AND EXISTS
+                (SELECT 1 FROM participants x WHERE x.post_id = p.id AND x.user_id = %s::uuid)))""")
+            params.append(me)
         if upcoming:
             where.append("p.meet_at >= now()")
         sql = POST_SELECT + " WHERE " + " AND ".join(where) + " ORDER BY p.meet_at, p.id LIMIT %s OFFSET %s"
@@ -426,8 +444,9 @@ def create_app(database_url: str | None = None) -> FastAPI:
         return Response(status_code=204)
 
     # --- 식사 완료와 평가 (3단계) --------------------------------------------
-    # 예약금·확정 흐름은 아직 없다. 그래서 '약속 시각이 지난 뒤 참여자가 식사 완료를 확인'하면
-    # 그 약속의 참여자끼리 서로 한 번씩 평가할 수 있다. 예약금·확정은 다음 단계에서 앞에 끼워 넣는다.
+    # 흐름: 참여 -> (약속 전) 참여자 모두 예약금 예치 -> 약속 확정(모집 마감)
+    #       -> (약속 후) 식사 완료 확인, 예약금 반환 -> 함께 먹은 사람끼리 평가
+    # 예약금은 실제 결제 없이 상태만 기록한다.
 
     @app.get("/api/me", response_model=Me)
     def get_me(conn: psycopg.Connection = Depends(get_conn), authorization: str | None = Header(None)):
@@ -438,13 +457,15 @@ def create_app(database_url: str | None = None) -> FastAPI:
 
     @app.get("/api/me/meals", response_model=list[Meal])
     def my_meals(conn: psycopg.Connection = Depends(get_conn), authorization: str | None = Header(None)):
-        """내가 참여한 지난 약속 (최근 20개). 식사 완료 여부와, 같이 먹은 사람별 내 평가를 함께 준다."""
+        """내가 참여한 약속: 앞으로의 약속 전부 + 지난 약속 최근 20개.
+        예약금·확정·식사 완료 상태와, 함께 먹은 사람별 내 평가를 함께 준다."""
         me = require_user(conn, authorization)
+        mine = """ AND p.status <> 'cancelled'
+                AND EXISTS (SELECT 1 FROM participants x WHERE x.post_id = p.id AND x.user_id = %s)"""
         posts = conn.execute(
-            POST_SELECT + """ WHERE p.meet_at < now() AND p.status <> 'cancelled'
-                AND EXISTS (SELECT 1 FROM participants x WHERE x.post_id = p.id AND x.user_id = %s)
-                ORDER BY p.meet_at DESC LIMIT 20""",
-            [me, me],
+            POST_SELECT + " WHERE p.meet_at >= now()" + mine + " ORDER BY p.meet_at", [me, me]
+        ).fetchall() + conn.execute(
+            POST_SELECT + " WHERE p.meet_at < now()" + mine + " ORDER BY p.meet_at DESC LIMIT 20", [me, me]
         ).fetchall()
         if not posts:
             return []
@@ -452,6 +473,12 @@ def create_app(database_url: str | None = None) -> FastAPI:
         appts = {r["post_id"]: r for r in conn.execute(
             "SELECT post_id, status, completed_at FROM appointments WHERE post_id = ANY(%s)", [ids]
         ).fetchall()}
+        deposits = {r["post_id"]: r for r in conn.execute(
+            """SELECT post_id, count(*) FILTER (WHERE status = 'held') AS held,
+                      max(status) FILTER (WHERE user_id = %s) AS mine
+               FROM deposits WHERE post_id = ANY(%s) GROUP BY post_id""", [me, ids]
+        ).fetchall()}
+        now = datetime.now(timezone.utc)
         members: dict[int, list] = {i: [] for i in ids}
         for r in conn.execute(
             """SELECT pa.post_id, u.id::text AS user_id, u.nickname, u.emoji, u.department, u.grade, u.bapkg,
@@ -470,8 +497,11 @@ def create_app(database_url: str | None = None) -> FastAPI:
             })
         return [{
             "post": _post(p),
+            "is_past": p["meet_at"] < now,
             "appointment_status": appts.get(p["id"], {}).get("status"),
             "completed_at": appts.get(p["id"], {}).get("completed_at"),
+            "my_deposit": deposits.get(p["id"], {}).get("mine"),
+            "deposits_held": deposits.get(p["id"], {}).get("held", 0),
             "members": members[p["id"]],
         } for p in posts]
 
@@ -489,11 +519,88 @@ def create_app(database_url: str | None = None) -> FastAPI:
             raise _error(403, "not_participant", "이 약속의 참여자만 할 수 있어요")
         return post
 
+    def _deposit_summary(conn, post_id: int, me: str) -> dict:
+        return conn.execute(
+            """SELECT a.post_id, a.status AS appointment_status, a.deposit_amount AS amount,
+                      (SELECT status FROM deposits d WHERE d.post_id = a.post_id AND d.user_id = %s) AS my_deposit,
+                      (SELECT count(*) FROM deposits d WHERE d.post_id = a.post_id AND d.status = 'held')::int
+                        AS deposits_held,
+                      (SELECT count(*) FROM participants x WHERE x.post_id = a.post_id)::int AS joined
+               FROM appointments a WHERE a.post_id = %s""",
+            [me, post_id],
+        ).fetchone()
+
+    @app.post("/api/posts/{post_id}/deposit", response_model=DepositSummary, status_code=201,
+              responses={200: {"description": "이미 예치함"}, 401: {}, 403: {}, 404: {},
+                         409: {"description": "past / closed"}})
+    def hold_deposit(post_id: int, response: Response, conn: psycopg.Connection = Depends(get_conn),
+                     authorization: str | None = Header(None)):
+        """예약금 예치 기록. 약속 시각 전에, 참여자만. 실제 결제는 하지 않는다."""
+        me = require_user(conn, authorization)
+        post = _lock_post_as_participant(conn, post_id, me)
+        if post["status"] == "cancelled":
+            raise _error(409, "closed", "취소된 약속입니다")
+        if not post["is_future"]:
+            raise _error(409, "past", "약속 시간이 지나 예치할 수 없어요")
+        conn.execute("INSERT INTO appointments (post_id) VALUES (%s) ON CONFLICT (post_id) DO NOTHING", [post_id])
+        appt = conn.execute("SELECT status, deposit_amount FROM appointments WHERE post_id = %s",
+                            [post_id]).fetchone()
+        if appt["status"] not in ("pending_deposit", "confirmed"):
+            raise _error(409, "closed", "이미 종료된 약속입니다")
+        inserted = conn.execute(
+            """INSERT INTO deposits (post_id, user_id, amount) VALUES (%s, %s, %s)
+               ON CONFLICT (post_id, user_id) DO NOTHING RETURNING status""",
+            [post_id, me, appt["deposit_amount"]],
+        ).fetchone()
+        if inserted is None:
+            response.status_code = 200  # 이미 예치함 (같은 요청을 다시 보내도 결과가 같다)
+        summary = _deposit_summary(conn, post_id, me)
+        conn.commit()
+        return summary
+
+    @app.post("/api/posts/{post_id}/confirm", response_model=DepositSummary,
+              responses={401: {}, 403: {}, 404: {},
+                         409: {"description": "past / closed / alone / waiting_deposits"}})
+    def confirm_meeting(post_id: int, conn: psycopg.Connection = Depends(get_conn),
+                        authorization: str | None = Header(None)):
+        """약속 확정. 참여자 모두가 예치해야 한다. 확정하면 모집이 끝나(closed) 새 참여를 받지 않는다.
+
+        모집글 행을 잠근 상태에서 '참여 인원 = 예치 인원'을 확인한다. 참여 트리거도 같은 행을 잠그므로,
+        확인과 확정 사이에 누군가 새로 참여해 예치하지 않은 사람이 생기는 일은 없다.
+        """
+        me = require_user(conn, authorization)
+        post = _lock_post_as_participant(conn, post_id, me)
+        if post["status"] == "cancelled":
+            raise _error(409, "closed", "취소된 약속입니다")
+        appt = conn.execute("SELECT status FROM appointments WHERE post_id = %s", [post_id]).fetchone()
+        if appt and appt["status"] == "confirmed":
+            return _deposit_summary(conn, post_id, me)  # 이미 확정됨
+        if appt and appt["status"] != "pending_deposit":
+            raise _error(409, "closed", "이미 종료된 약속입니다")
+        if not post["is_future"]:
+            raise _error(409, "past", "약속 시간이 지나 확정할 수 없어요")
+        if post["joined"] < 2:
+            raise _error(409, "alone", "함께할 참여자가 아직 없어요")
+        held = conn.execute(
+            "SELECT count(*) AS n FROM deposits WHERE post_id = %s AND status = 'held'", [post_id]
+        ).fetchone()["n"]
+        if held < post["joined"]:
+            raise _error(409, "waiting_deposits",
+                         f"{post['joined'] - held}명이 아직 예약금을 예치하지 않았어요")
+        conn.execute("UPDATE appointments SET status = 'confirmed', confirmed_at = now() WHERE post_id = %s",
+                     [post_id])
+        conn.execute("UPDATE posts SET status = 'closed' WHERE id = %s", [post_id])
+        summary = _deposit_summary(conn, post_id, me)
+        conn.commit()
+        return summary
+
     @app.post("/api/posts/{post_id}/complete",
-              responses={401: {}, 403: {}, 404: {}, 409: {"description": "not_yet / alone / closed"}})
+              responses={401: {}, 403: {}, 404: {},
+                         409: {"description": "not_yet / not_confirmed / alone / closed"}})
     def complete_meal(post_id: int, conn: psycopg.Connection = Depends(get_conn),
                       authorization: str | None = Header(None)):
-        """식사 완료 확인. 참여자 중 한 명이 확인하면 약속이 completed가 된다. 다시 보내도 결과가 같다."""
+        """식사 완료 확인. 확정된 약속만, 약속 시각 이후에, 참여자 중 한 명이 확인하면 completed가 되고
+        예치된 예약금이 모두 반환된다. 다시 보내도 결과가 같다."""
         me = require_user(conn, authorization)
         post = _lock_post_as_participant(conn, post_id, me)
         if post["status"] == "cancelled":
@@ -502,16 +609,20 @@ def create_app(database_url: str | None = None) -> FastAPI:
             raise _error(409, "not_yet", "약속 시간이 지난 뒤에 식사 완료를 확인할 수 있어요")
         if post["joined"] < 2:
             raise _error(409, "alone", "함께 식사한 참여자가 없어요")
+        appt = conn.execute("SELECT status FROM appointments WHERE post_id = %s", [post_id]).fetchone()
+        if appt is None or appt["status"] == "pending_deposit":
+            raise _error(409, "not_confirmed", "예약금 예치와 약속 확정을 마친 약속만 식사 완료를 확인할 수 있어요")
+        if appt["status"] not in ("confirmed", "completed"):  # no_show, cancelled
+            raise _error(409, "closed", "이미 종료된 약속입니다")
         row = conn.execute(
-            """INSERT INTO appointments (post_id, status, completed_at) VALUES (%s, 'completed', now())
-               ON CONFLICT (post_id) DO UPDATE
-                 SET status = 'completed', completed_at = COALESCE(appointments.completed_at, now())
-                 WHERE appointments.status IN ('pending_deposit', 'confirmed', 'completed')
-               RETURNING status, completed_at""",
+            """UPDATE appointments SET status = 'completed', completed_at = COALESCE(completed_at, now())
+               WHERE post_id = %s RETURNING status, completed_at""",
             [post_id],
         ).fetchone()
-        if row is None:  # no_show 또는 cancelled로 끝난 약속
-            raise _error(409, "closed", "이미 종료된 약속입니다")
+        conn.execute(
+            "UPDATE deposits SET status = 'returned', returned_at = now() WHERE post_id = %s AND status = 'held'",
+            [post_id],
+        )
         conn.commit()
         return {"post_id": post_id, "status": row["status"], "completed_at": row["completed_at"]}
 

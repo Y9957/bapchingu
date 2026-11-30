@@ -94,12 +94,13 @@ def test_block_and_unblock_visible_immediately(slow_server, make_post):
             assert c.get(f"/api/posts/{pid}", headers=h).status_code == 200, "해제 직후에도 숨겨짐"
 
 
-def test_complete_and_rating_visible_immediately(slow_server, make_post):
+def test_complete_and_rating_visible_immediately(slow_server, make_post, confirm_in_db):
     with httpx.Client(base_url=slow_server) as c:
         for i in range(ROUNDS):
             a = c.post("/api/guests", json={"nickname": f"평가{i}"}).json()
             h = {"Authorization": f"Bearer {a['token']}"}
             pid = make_post(capacity=4, members=[a["user_id"]], joined=2, hours_from_now=-1)
+            confirm_in_db(pid)
             host = c.get(f"/api/posts/{pid}").json()["host"]["id"]
             assert c.post(f"/api/posts/{pid}/complete", headers=h).status_code == 200
             # 완료 응답 직후 평가: 완료가 아직 반영 안 됐으면 409 not_completed
@@ -107,3 +108,23 @@ def test_complete_and_rating_visible_immediately(slow_server, make_post):
             assert r.status_code == 201, f"완료 직후 평가가 {r.status_code}"
             meal = next(m for m in c.get("/api/me/meals", headers=h).json() if m["post"]["id"] == pid)
             assert meal["members"][0]["my_score"] == "good", "평가 직후 조회에 반영 안 됨"
+
+
+def test_deposit_and_confirm_visible_immediately(slow_server, make_post):
+    with httpx.Client(base_url=slow_server) as c:
+        for i in range(ROUNDS):
+            a = c.post("/api/guests", json={"nickname": f"예치{i}"}).json()
+            h = {"Authorization": f"Bearer {a['token']}"}
+            pid = make_post(capacity=4, host=a["user_id"], joined=1)
+            other = c.post("/api/guests", json={"nickname": f"상대{i}"}).json()
+            ho = {"Authorization": f"Bearer {other['token']}"}
+            assert c.post(f"/api/posts/{pid}/join", headers=ho).status_code == 200
+            assert c.post(f"/api/posts/{pid}/deposit", headers=h).status_code == 201
+            # 예치 응답 직후 상대가 예치하고 바로 확정: 앞의 예치가 반영 안 됐으면 waiting_deposits
+            assert c.post(f"/api/posts/{pid}/deposit", headers=ho).status_code == 201
+            r = c.post(f"/api/posts/{pid}/confirm", headers=ho)
+            assert r.status_code == 200, f"예치 직후 확정이 {r.status_code} {r.text}"
+            # 확정 응답 직후 다른 사람의 참여는 막혀야 한다
+            late = c.post("/api/guests", json={"nickname": f"늦음{i}"}).json()
+            r = c.post(f"/api/posts/{pid}/join", headers={"Authorization": f"Bearer {late['token']}"})
+            assert r.status_code == 409, "확정 직후에도 참여가 됨"

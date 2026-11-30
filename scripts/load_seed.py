@@ -142,6 +142,15 @@ def load(conn: psycopg.Connection, base: date) -> None:
                 [(post_id, u) for u in members],
             )
 
+            # 데모 참여자는 예약금을 이미 예치한 상태로 넣는다 (실제 결제 없음, 기록만).
+            # 데모 사용자는 버튼을 누를 수 없으므로, 이렇게 해야 실제 사용자가 참여 -> 예치 -> 확정
+            # 흐름을 혼자서 끝까지 시연할 수 있다.
+            cur.execute("INSERT INTO appointments (post_id) VALUES (%s)", [post_id])
+            cur.executemany(
+                "INSERT INTO deposits (post_id, user_id, amount) VALUES (%s, %s, 3000)",
+                [(post_id, u) for u in members],
+            )
+
     conn.commit()
 
 
