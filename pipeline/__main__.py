@@ -9,6 +9,10 @@
     python -m pipeline review export review.csv
     python -m pipeline review apply review.csv
 
+    # 이미 있는 맛집의 가격 제보 검토
+    python -m pipeline review price-export prices.csv
+    python -m pipeline review price-apply prices.csv
+
 환경 변수: DATABASE_URL (기본: docker compose의 개발 DB), KAKAO_REST_API_KEY (collect만)
 """
 from __future__ import annotations
@@ -40,6 +44,8 @@ def main(argv: list[str] | None = None) -> int:
     rs = r.add_subparsers(dest="review_cmd", required=True)
     rs.add_parser("export").add_argument("path", type=Path)
     rs.add_parser("apply").add_argument("path", type=Path)
+    rs.add_parser("price-export").add_argument("path", type=Path)
+    rs.add_parser("price-apply").add_argument("path", type=Path)
     args = ap.parse_args(argv)
 
     url = os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL)
@@ -61,15 +67,22 @@ def main(argv: list[str] | None = None) -> int:
         elif args.review_cmd == "export":
             n = review.export_csv(conn, args.path)
             print(f"검토 대기 {n}곳 -> {args.path}")
+        elif args.review_cmd == "price-export":
+            n = review.price_export_csv(conn, args.path)
+            print(f"가격 제보가 있는 맛집 {n}곳 -> {args.path}")
         else:
+            apply = review.apply_rows if args.review_cmd == "apply" else review.price_apply_rows
             try:
-                counts = review.apply_rows(conn, review.read_csv(args.path))
+                counts = apply(conn, review.read_csv(args.path))
             except review.ReviewError as e:
                 conn.rollback()
                 print("반영하지 않았습니다. 고칠 곳:\n" + "\n".join(f"  - {x}" for x in e.errors), file=sys.stderr)
                 return 1
             conn.commit()
-            print(f"승인 {counts['approve']}곳, 제외 {counts['reject']}곳, 병합 {counts['merge']}곳")
+            if args.review_cmd == "apply":
+                print(f"승인 {counts['approve']}곳, 제외 {counts['reject']}곳, 병합 {counts['merge']}곳")
+            else:
+                print(f"가격 반영 {counts['accept']}곳, 반영 안 함 {counts['dismiss']}곳")
     return 0
 
 

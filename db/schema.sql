@@ -2,7 +2,7 @@
 -- 외래키가 가리키는 테이블이 먼저 만들어지도록 순서를 맞췄다.
 -- 다시 실행해도 되도록 맨 위에서 전부 지운다. (개발용)
 
-DROP TABLE IF EXISTS collection_runs, events, feedback, restaurant_votes, saved_friends, reports, blocks,
+DROP TABLE IF EXISTS restaurant_reports, collection_runs, events, feedback, restaurant_votes, saved_friends, reports, blocks,
   ratings, messages, deposits, appointments, participants, posts, free_slots, restaurants, sessions, users CASCADE;
 DROP FUNCTION IF EXISTS enforce_capacity() CASCADE;
 
@@ -63,15 +63,30 @@ CREATE TABLE restaurants (
   lng             DOUBLE PRECISION,
   lat             DOUBLE PRECISION,
   last_seen_at    TIMESTAMPTZ,               -- 마지막 수집에서 카카오 검색 결과에 있었던 시각
-  -- 사용자 추천: 추천한 사람이 적은 값은 따로 둔다. 검토하는 사람이 확인해야 menu/price_krw로 옮겨진다
-  suggested_by        UUID REFERENCES users(id) ON DELETE SET NULL,
-  suggested_at        TIMESTAMPTZ,
-  suggest_reason      TEXT,
-  reported_menu       TEXT,
-  reported_price_krw  INTEGER CHECK (reported_price_krw > 0),
-  reported_per_person BOOLEAN,
   UNIQUE (name, area)
 );
+
+-- 사용자 제보: 새 맛집 추천(suggest)과 이미 있는 맛집의 가격 제보(price).
+-- 제보한 메뉴·가격은 여기에만 둔다. 검토하는 사람이 확인해야 restaurants.menu/price_krw로 옮겨진다.
+-- 같은 곳을 여러 명이 추천·제보하면 행이 여러 개가 되고, 검토는 사람 수가 많은 곳부터 한다.
+CREATE TABLE restaurant_reports (
+  id             BIGSERIAL PRIMARY KEY,
+  restaurant_id  BIGINT NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+  user_id        UUID REFERENCES users(id) ON DELETE SET NULL,
+  kind           TEXT NOT NULL CHECK (kind IN ('suggest', 'price')),
+  menu           TEXT,
+  price_krw      INTEGER CHECK (price_krw > 0),
+  per_person     BOOLEAN,
+  reason         TEXT,
+  status         TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'dismissed')),
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  reviewed_at    TIMESTAMPTZ,
+  CHECK (kind <> 'price' OR price_krw IS NOT NULL)   -- 가격 제보에는 가격이 있어야 한다
+);
+-- 한 사람은 한 맛집에 같은 종류의 '검토 대기' 제보를 하나만 둔다 (다시 보내면 고쳐 쓴다)
+CREATE UNIQUE INDEX restaurant_reports_one_pending ON restaurant_reports (restaurant_id, user_id, kind)
+  WHERE status = 'pending';
+CREATE INDEX restaurant_reports_user_time ON restaurant_reports (user_id, created_at);
 
 -- 3. 모집과 참여 ---------------------------------------------------------
 CREATE TABLE posts (

@@ -99,7 +99,8 @@ class Restaurant(BaseModel):
     votes: int
 
 
-MAX_SUGGESTIONS_PER_DAY = 5
+MAX_SUGGESTIONS_PER_DAY = 5      # 새 맛집 추천 (다른 사람 추천에 +1 한 것도 센다)
+MAX_PRICE_REPORTS_PER_DAY = 10   # 가격 제보
 
 
 class SuggestionIn(BaseModel):
@@ -113,16 +114,38 @@ class SuggestionIn(BaseModel):
 
 
 class SuggestionOut(BaseModel):
-    id: int
+    id: int                          # 맛집(restaurants) id
     name: str
     area: str
     category: str
-    menu: str | None
+    menu: str | None                 # 아래 넷은 내가 적은 값
     price_krw: int | None
     price_per_person: bool | None
     reason: str | None
     status: Literal["pending", "approved", "rejected"]
     suggested_at: datetime
+    supporters: int                  # 이 식당을 추천한 사람 수 (나 포함)
+    first: bool                      # 내가 처음 추천했는가 (아니면 다른 사람 추천에 +1)
+
+
+class PriceReportIn(BaseModel):
+    menu: str = Field(min_length=1, max_length=60)
+    price_krw: int = Field(gt=0, le=200_000)
+    price_per_person: bool = False
+    note: str | None = Field(None, max_length=120)
+
+
+class PriceReportOut(BaseModel):
+    id: int
+    restaurant_id: int
+    restaurant_name: str
+    menu: str | None
+    price_krw: int
+    price_per_person: bool | None
+    note: str | None
+    status: Literal["pending", "accepted", "dismissed"]
+    created_at: datetime
+    reporters: int                   # 이 맛집에 검토 대기 중인 가격 제보를 한 사람 수 (나 포함)
 
 
 class GuestIn(BaseModel):
@@ -231,7 +254,7 @@ def _error(status_code: int, code: str, message: str) -> HTTPException:
 SERVER_EVENTS = {
     "guest_created", "post_joined", "user_blocked", "user_unblocked",
     "deposit_held", "meeting_confirmed", "meal_completed", "rating_submitted",
-    "restaurant_suggested",
+    "restaurant_suggested", "price_reported",
 }
 # 화면이 보낼 수 있는 이벤트와, 각 이벤트가 가질 수 있는 속성 키
 CLIENT_EVENTS: dict[str, set[str]] = {
@@ -422,57 +445,120 @@ def create_app(database_url: str | None = None) -> FastAPI:
         except HTTPException:
             return None
 
-    # --- 사용자 맛집 추천 -------------------------------------------------------
-    # 추천은 status='suggested'로 들어가 앱에 바로 보이지 않는다. 5단계 수집 후보와 같은 검토 CSV
-    # (python -m pipeline review)에서 사람이 확인해 approve해야 맛집 목록에 나온다.
-    # 추천한 사람이 적은 메뉴·가격은 reported_* 칸에만 두고, 검토자가 확인한 값만 price_krw가 된다.
+    # --- 사용자 제보: 맛집 추천과 가격 제보 ------------------------------------------
+    # 제보는 restaurant_reports에 쌓이고 앱에 바로 반영되지 않는다. 사람이 검토 CSV
+    # (python -m pipeline review ...)에서 확인한 값만 맛집 목록·가격(price_krw)이 된다.
+    # 같은 식당을 여러 명이 추천하면 거절하지 않고 추천 수를 모은다. 검토는 사람 수가 많은 곳부터 한다.
 
+    TODAY_KST = "date_trunc('day', now() AT TIME ZONE 'Asia/Seoul') AT TIME ZONE 'Asia/Seoul'"
     SUGGESTION_SELECT = """
-        SELECT id, name, area, category, reported_menu AS menu, reported_price_krw AS price_krw,
-               reported_per_person AS price_per_person, suggest_reason AS reason, suggested_at,
-               CASE status WHEN 'suggested' THEN 'pending' WHEN 'active' THEN 'approved' ELSE 'rejected' END AS status
-        FROM restaurants"""
+        SELECT r.id, r.name, r.area, r.category, rr.menu, rr.price_krw, rr.per_person AS price_per_person,
+               rr.reason, rr.created_at AS suggested_at,
+               CASE r.status WHEN 'suggested' THEN 'pending' WHEN 'active' THEN 'approved' ELSE 'rejected' END AS status,
+               (SELECT count(*) FROM restaurant_reports x
+                 WHERE x.restaurant_id = r.id AND x.kind = 'suggest')::int AS supporters,
+               NOT EXISTS (SELECT 1 FROM restaurant_reports y
+                 WHERE y.restaurant_id = r.id AND y.kind = 'suggest' AND y.id < rr.id) AS first
+        FROM restaurant_reports rr JOIN restaurants r ON r.id = rr.restaurant_id
+        WHERE rr.kind = 'suggest'"""
+    PRICE_REPORT_SELECT = """
+        SELECT rr.id, rr.restaurant_id, r.name AS restaurant_name, rr.menu, rr.price_krw,
+               rr.per_person AS price_per_person, rr.reason AS note, rr.status, rr.created_at,
+               (SELECT count(*) FROM restaurant_reports x WHERE x.restaurant_id = rr.restaurant_id
+                  AND x.kind = 'price' AND x.status = 'pending')::int AS reporters
+        FROM restaurant_reports rr JOIN restaurants r ON r.id = rr.restaurant_id
+        WHERE rr.kind = 'price'"""
+
+    def _count_today(conn, me, kind) -> int:
+        return conn.execute(
+            f"SELECT count(*) AS n FROM restaurant_reports WHERE user_id = %s AND kind = %s AND created_at >= {TODAY_KST}",
+            [me, kind]).fetchone()["n"]
 
     @app.post("/api/restaurants/suggestions", response_model=SuggestionOut, status_code=201,
-              responses={401: {}, 409: {"description": "exists"}, 429: {"description": "too_many"}})
-    def suggest_restaurant(body: SuggestionIn, conn: psycopg.Connection = Depends(get_conn),
+              responses={200: {"description": "이미 추천된 식당에 추천을 더함"}, 401: {},
+                         409: {"description": "exists / already_suggested"}, 429: {"description": "too_many"}})
+    def suggest_restaurant(body: SuggestionIn, response: Response, conn: psycopg.Connection = Depends(get_conn),
                            authorization: str | None = Header(None)):
         me = require_user(conn, authorization)
         name = " ".join(body.name.split())
         if body.price_per_person and body.price_krw is None:
             raise _error(422, "price_required", "1인 가격이라고 표시하려면 가격을 입력해 주세요")
-        # 같은 사용자가 하루(KST)에 너무 많이 보내지 못하게 한다
-        today = conn.execute(
-            """SELECT count(*) AS n FROM restaurants WHERE suggested_by = %s
-               AND suggested_at >= date_trunc('day', now() AT TIME ZONE 'Asia/Seoul') AT TIME ZONE 'Asia/Seoul'""",
-            [me]).fetchone()["n"]
-        if today >= MAX_SUGGESTIONS_PER_DAY:
+        if _count_today(conn, me, "suggest") >= MAX_SUGGESTIONS_PER_DAY:
             raise _error(429, "too_many", f"맛집 추천은 하루 {MAX_SUGGESTIONS_PER_DAY}곳까지 할 수 있어요")
-        # 공백·기호·대소문자만 다른 같은 이름이 있으면 받지 않는다 (지역과 상관없이)
+        # 같은 이름을 두 사람이 동시에 처음 추천해도 식당이 두 개 생기지 않게, 추천 생성은 한 번에 하나씩
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext('restaurant_suggestion'))")
+        # 공백·기호·대소문자만 다른 같은 이름이면 같은 식당으로 본다 (지역과 상관없이)
         key = norm_name(name)
-        for row in conn.execute("SELECT name, status FROM restaurants"):
-            if norm_name(row["name"]) == key:
-                msg = {"active": "이미 맛집 목록에 있는 식당이에요",
-                       "suggested": "이미 추천돼서 확인을 기다리는 식당이에요"}.get(row["status"], "검토에서 제외된 식당이에요")
-                raise _error(409, "exists", msg)
-        row = conn.execute(
-            """INSERT INTO restaurants (source_key, name, area, category, status, collected_at,
-                                        suggested_by, suggested_at, suggest_reason,
-                                        reported_menu, reported_price_krw, reported_per_person)
-               VALUES ('user:' || gen_random_uuid(), %s, %s, %s, 'suggested', now(), %s, now(), %s, %s, %s, %s)
-               RETURNING id""",
-            [name, body.area, body.category, me, body.reason.strip(), (body.menu or "").strip() or None,
-             body.price_krw, body.price_per_person]).fetchone()
+        existing = next((r for r in conn.execute("SELECT id, name, status FROM restaurants")
+                         if norm_name(r["name"]) == key), None)
+        if existing and existing["status"] == "active":
+            raise _error(409, "exists", "이미 맛집 목록에 있는 식당이에요. 가격이 다르면 맛집 카드에서 제보해 주세요")
+        if existing and existing["status"] != "suggested":
+            raise _error(409, "exists", "검토에서 제외된 식당이에요")
+        if existing:
+            already = conn.execute(
+                "SELECT 1 FROM restaurant_reports WHERE restaurant_id = %s AND user_id = %s AND kind = 'suggest'",
+                [existing["id"], me]).fetchone()
+            if already:
+                raise _error(409, "already_suggested", "이미 추천한 식당이에요")
+            rid, joined = existing["id"], True   # 다른 사람(또는 수집)이 먼저 올린 후보에 추천을 더한다
+            response.status_code = 200
+        else:
+            rid, joined = conn.execute(
+                """INSERT INTO restaurants (source_key, name, area, category, status, collected_at)
+                   VALUES ('user:' || gen_random_uuid(), %s, %s, %s, 'suggested', now()) RETURNING id""",
+                [name, body.area, body.category]).fetchone()["id"], False
+        report = conn.execute(
+            """INSERT INTO restaurant_reports (restaurant_id, user_id, kind, menu, price_krw, per_person, reason)
+               VALUES (%s, %s, 'suggest', %s, %s, %s, %s) RETURNING id""",
+            [rid, me, (body.menu or "").strip() or None, body.price_krw, body.price_per_person,
+             body.reason.strip()]).fetchone()["id"]
         log_event(conn, "restaurant_suggested", me, None,
-                  {"category": body.category, "has_price": body.price_krw is not None})
-        result = conn.execute(SUGGESTION_SELECT + " WHERE id = %s", [row["id"]]).fetchone()
+                  {"category": body.category, "has_price": body.price_krw is not None, "joined": joined})
+        result = conn.execute(SUGGESTION_SELECT + " AND rr.id = %s", [report]).fetchone()
         conn.commit()
         return result
 
     @app.get("/api/me/suggestions", response_model=list[SuggestionOut])
     def my_suggestions(conn: psycopg.Connection = Depends(get_conn), authorization: str | None = Header(None)):
         me = require_user(conn, authorization)
-        return conn.execute(SUGGESTION_SELECT + " WHERE suggested_by = %s ORDER BY suggested_at DESC, id DESC",
+        return conn.execute(SUGGESTION_SELECT + " AND rr.user_id = %s ORDER BY rr.created_at DESC, rr.id DESC",
+                            [me]).fetchall()
+
+    @app.post("/api/restaurants/{restaurant_id}/price-reports", response_model=PriceReportOut, status_code=201,
+              responses={200: {"description": "검토 대기 중인 내 제보를 고쳐 씀"}, 401: {}, 404: {},
+                         429: {"description": "too_many"}})
+    def report_price(restaurant_id: int, body: PriceReportIn, response: Response,
+                     conn: psycopg.Connection = Depends(get_conn), authorization: str | None = Header(None)):
+        """이미 목록에 있는 맛집의 가격이 달라졌다는 제보. 검토 전까지 맛집 가격은 바뀌지 않는다."""
+        me = require_user(conn, authorization)
+        r = conn.execute("SELECT id FROM restaurants WHERE id = %s AND status = 'active'", [restaurant_id]).fetchone()
+        if r is None:
+            raise _error(404, "not_found", "맛집을 찾을 수 없어요")
+        values = [body.menu.strip(), body.price_krw, body.price_per_person, (body.note or "").strip() or None]
+        # 검토 대기 중인 내 제보가 있으면 새로 쌓지 않고 고쳐 쓴다 (한 사람이 같은 곳에 여러 표를 넣지 못하게)
+        updated = conn.execute(
+            """UPDATE restaurant_reports SET menu = %s, price_krw = %s, per_person = %s, reason = %s
+               WHERE restaurant_id = %s AND user_id = %s AND kind = 'price' AND status = 'pending' RETURNING id""",
+            [*values, restaurant_id, me]).fetchone()
+        if updated:
+            report, response.status_code = updated["id"], 200
+        else:
+            if _count_today(conn, me, "price") >= MAX_PRICE_REPORTS_PER_DAY:
+                raise _error(429, "too_many", f"가격 제보는 하루 {MAX_PRICE_REPORTS_PER_DAY}건까지 할 수 있어요")
+            report = conn.execute(
+                """INSERT INTO restaurant_reports (restaurant_id, user_id, kind, menu, price_krw, per_person, reason)
+                   VALUES (%s, %s, 'price', %s, %s, %s, %s) RETURNING id""",
+                [restaurant_id, me, *values]).fetchone()["id"]
+            log_event(conn, "price_reported", me, None, {"per_person": body.price_per_person})
+        result = conn.execute(PRICE_REPORT_SELECT + " AND rr.id = %s", [report]).fetchone()
+        conn.commit()
+        return result
+
+    @app.get("/api/me/price-reports", response_model=list[PriceReportOut])
+    def my_price_reports(conn: psycopg.Connection = Depends(get_conn), authorization: str | None = Header(None)):
+        me = require_user(conn, authorization)
+        return conn.execute(PRICE_REPORT_SELECT + " AND rr.user_id = %s ORDER BY rr.created_at DESC LIMIT 50",
                             [me]).fetchall()
 
     # --- 쓰기 (3단계) --------------------------------------------------------

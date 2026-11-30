@@ -82,6 +82,7 @@ test('toAppRestaurant: 원본 키를 id로 쓰고, 1인 가격 여부를 예산 
     source_url: 'https://example.com', status: 'active', votes: 0,
   });
   assert.equal(r.id, 'real-41');
+  assert.equal(r.dbId, 41);
   assert.equal(r.food, '고기');
   assert.equal(r.emoji, '🥩');
   assert.equal(r.priceVerified, true);

@@ -96,6 +96,7 @@
   function toAppRestaurant(r) {
     return {
       id: r.source_key || 'db-' + r.id,
+      dbId: r.id,
       name: r.name,
       area: r.area,
       food: r.category,
