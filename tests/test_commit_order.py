@@ -92,3 +92,18 @@ def test_block_and_unblock_visible_immediately(slow_server, make_post):
             assert c.get(f"/api/posts/{pid}", headers=h).status_code == 404, "차단 직후에도 보임"
             assert c.delete(f"/api/blocks/{host}", headers=h).status_code == 204
             assert c.get(f"/api/posts/{pid}", headers=h).status_code == 200, "해제 직후에도 숨겨짐"
+
+
+def test_complete_and_rating_visible_immediately(slow_server, make_post):
+    with httpx.Client(base_url=slow_server) as c:
+        for i in range(ROUNDS):
+            a = c.post("/api/guests", json={"nickname": f"평가{i}"}).json()
+            h = {"Authorization": f"Bearer {a['token']}"}
+            pid = make_post(capacity=4, members=[a["user_id"]], joined=2, hours_from_now=-1)
+            host = c.get(f"/api/posts/{pid}").json()["host"]["id"]
+            assert c.post(f"/api/posts/{pid}/complete", headers=h).status_code == 200
+            # 완료 응답 직후 평가: 완료가 아직 반영 안 됐으면 409 not_completed
+            r = c.post(f"/api/posts/{pid}/ratings", json={"ratee_id": host, "score": "good"}, headers=h)
+            assert r.status_code == 201, f"완료 직후 평가가 {r.status_code}"
+            meal = next(m for m in c.get("/api/me/meals", headers=h).json() if m["post"]["id"] == pid)
+            assert meal["members"][0]["my_score"] == "good", "평가 직후 조회에 반영 안 됨"

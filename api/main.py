@@ -13,8 +13,11 @@
     POST /api/guests             게스트 계정 만들기 -> 토큰 발급
     POST /api/posts/{post_id}/join  모집글 참여 (Authorization: Bearer <토큰>)
     GET/POST /api/blocks, DELETE /api/blocks/{user_id}  차단 목록·차단·해제
+    GET /api/me, GET /api/me/meals                  내 정보, 내가 참여한 지난 약속
+    POST /api/posts/{post_id}/complete              식사 완료 확인
+    POST /api/posts/{post_id}/ratings               함께 식사한 사람 평가
 
-평가·예약금 쓰기 API는 아직 없다 (README의 3단계 순서 참고).
+예약금·확정 쓰기 API는 아직 없다 (README의 3단계 순서 참고).
 """
 import hashlib
 import os
@@ -109,6 +112,51 @@ class BlockedUser(BaseModel):
     department: str | None
     grade: int | None
     blocked_at: datetime
+
+
+Score = Literal["good", "normal", "bad"]
+# 프로토타입과 같은 점수: 좋았어요 +3kg, 보통이에요 0kg, 아쉬웠어요 -3kg
+SCORE_DELTA = {"good": 3, "normal": 0, "bad": -3}
+DELTA_SCORE = {v: k for k, v in SCORE_DELTA.items()}
+
+
+class Me(BaseModel):
+    user_id: str
+    nickname: str
+    department: str | None
+    bapkg: int
+
+
+class MealMember(BaseModel):
+    user_id: str
+    nickname: str
+    emoji: str | None
+    department: str | None
+    grade: int | None
+    bapkg: int
+    my_score: Score | None          # 내가 이 사람에게 준 평가 (아직 안 했으면 null)
+    my_rating_status: str | None    # applied / pending_review
+
+
+class Meal(BaseModel):
+    post: Post
+    appointment_status: str | None  # null이면 아직 식사 완료 확인 전
+    completed_at: datetime | None
+    members: list[MealMember]       # 나를 뺀 같은 약속 참여자
+
+
+class RatingIn(BaseModel):
+    ratee_id: UUID
+    score: Score
+
+
+class RatingOut(BaseModel):
+    post_id: int
+    ratee_id: str
+    score: Score
+    delta: int
+    status: Literal["applied", "pending_review"]
+    ratee_bapkg: int                # 반영 후 상대의 밥kg (검토 대기면 그대로)
 
 
 # 나와 상대(p.host_id) 사이에 어느 방향이든 차단이 있으면 참. 파라미터: [me, me]
@@ -376,6 +424,143 @@ def create_app(database_url: str | None = None) -> FastAPI:
         conn.execute("DELETE FROM blocks WHERE user_id = %s AND blocked_id = %s", [me, str(user_id)])
         conn.commit()
         return Response(status_code=204)
+
+    # --- 식사 완료와 평가 (3단계) --------------------------------------------
+    # 예약금·확정 흐름은 아직 없다. 그래서 '약속 시각이 지난 뒤 참여자가 식사 완료를 확인'하면
+    # 그 약속의 참여자끼리 서로 한 번씩 평가할 수 있다. 예약금·확정은 다음 단계에서 앞에 끼워 넣는다.
+
+    @app.get("/api/me", response_model=Me)
+    def get_me(conn: psycopg.Connection = Depends(get_conn), authorization: str | None = Header(None)):
+        me = require_user(conn, authorization)
+        return conn.execute(
+            "SELECT id::text AS user_id, nickname, department, bapkg FROM users WHERE id = %s", [me]
+        ).fetchone()
+
+    @app.get("/api/me/meals", response_model=list[Meal])
+    def my_meals(conn: psycopg.Connection = Depends(get_conn), authorization: str | None = Header(None)):
+        """내가 참여한 지난 약속 (최근 20개). 식사 완료 여부와, 같이 먹은 사람별 내 평가를 함께 준다."""
+        me = require_user(conn, authorization)
+        posts = conn.execute(
+            POST_SELECT + """ WHERE p.meet_at < now() AND p.status <> 'cancelled'
+                AND EXISTS (SELECT 1 FROM participants x WHERE x.post_id = p.id AND x.user_id = %s)
+                ORDER BY p.meet_at DESC LIMIT 20""",
+            [me, me],
+        ).fetchall()
+        if not posts:
+            return []
+        ids = [p["id"] for p in posts]
+        appts = {r["post_id"]: r for r in conn.execute(
+            "SELECT post_id, status, completed_at FROM appointments WHERE post_id = ANY(%s)", [ids]
+        ).fetchall()}
+        members: dict[int, list] = {i: [] for i in ids}
+        for r in conn.execute(
+            """SELECT pa.post_id, u.id::text AS user_id, u.nickname, u.emoji, u.department, u.grade, u.bapkg,
+                      rt.delta, rt.status AS rating_status
+               FROM participants pa
+               JOIN users u ON u.id = pa.user_id
+               LEFT JOIN ratings rt ON rt.post_id = pa.post_id AND rt.rater_id = %s AND rt.ratee_id = pa.user_id
+               WHERE pa.post_id = ANY(%s) AND pa.user_id <> %s
+               ORDER BY pa.joined_at""",
+            [me, ids, me],
+        ).fetchall():
+            members[r["post_id"]].append({
+                **{k: r[k] for k in ("user_id", "nickname", "emoji", "department", "grade", "bapkg")},
+                "my_score": DELTA_SCORE[r["delta"]] if r["delta"] is not None else None,
+                "my_rating_status": r["rating_status"],
+            })
+        return [{
+            "post": _post(p),
+            "appointment_status": appts.get(p["id"], {}).get("status"),
+            "completed_at": appts.get(p["id"], {}).get("completed_at"),
+            "members": members[p["id"]],
+        } for p in posts]
+
+    def _lock_post_as_participant(conn, post_id: int, me: str) -> dict:
+        post = conn.execute(
+            """SELECT p.status, p.meet_at > now() AS is_future,
+                      (SELECT count(*) FROM participants x WHERE x.post_id = p.id) AS joined,
+                      EXISTS (SELECT 1 FROM participants x WHERE x.post_id = p.id AND x.user_id = %s) AS is_member
+               FROM posts p WHERE p.id = %s FOR UPDATE""",
+            [me, post_id],
+        ).fetchone()
+        if post is None:
+            raise _error(404, "not_found", "모집글을 찾을 수 없습니다")
+        if not post["is_member"]:
+            raise _error(403, "not_participant", "이 약속의 참여자만 할 수 있어요")
+        return post
+
+    @app.post("/api/posts/{post_id}/complete",
+              responses={401: {}, 403: {}, 404: {}, 409: {"description": "not_yet / alone / closed"}})
+    def complete_meal(post_id: int, conn: psycopg.Connection = Depends(get_conn),
+                      authorization: str | None = Header(None)):
+        """식사 완료 확인. 참여자 중 한 명이 확인하면 약속이 completed가 된다. 다시 보내도 결과가 같다."""
+        me = require_user(conn, authorization)
+        post = _lock_post_as_participant(conn, post_id, me)
+        if post["status"] == "cancelled":
+            raise _error(409, "closed", "취소된 약속입니다")
+        if post["is_future"]:
+            raise _error(409, "not_yet", "약속 시간이 지난 뒤에 식사 완료를 확인할 수 있어요")
+        if post["joined"] < 2:
+            raise _error(409, "alone", "함께 식사한 참여자가 없어요")
+        row = conn.execute(
+            """INSERT INTO appointments (post_id, status, completed_at) VALUES (%s, 'completed', now())
+               ON CONFLICT (post_id) DO UPDATE
+                 SET status = 'completed', completed_at = COALESCE(appointments.completed_at, now())
+                 WHERE appointments.status IN ('pending_deposit', 'confirmed', 'completed')
+               RETURNING status, completed_at""",
+            [post_id],
+        ).fetchone()
+        if row is None:  # no_show 또는 cancelled로 끝난 약속
+            raise _error(409, "closed", "이미 종료된 약속입니다")
+        conn.commit()
+        return {"post_id": post_id, "status": row["status"], "completed_at": row["completed_at"]}
+
+    @app.post("/api/posts/{post_id}/ratings", response_model=RatingOut, status_code=201,
+              responses={400: {}, 401: {}, 403: {}, 404: {},
+                         409: {"description": "not_completed / already_rated"}})
+    def rate(post_id: int, body: RatingIn, conn: psycopg.Connection = Depends(get_conn),
+             authorization: str | None = Header(None)):
+        """같은 약속의 다른 참여자를 평가한다. (약속, 평가자, 대상)마다 한 번만 (ratings 기본키).
+
+        낮은 평가(bad)는 바로 반영하지 않고 검토 대기로 둔다. 사용자 테스트에서 '단지 안 맞았을 뿐인
+        상대를 낮게 평가하기 부담스럽다'는 의견이 있어, 한 번의 낮은 평가로 점수가 깎이지 않게 했다.
+        """
+        me = require_user(conn, authorization)
+        ratee = str(body.ratee_id)
+        if ratee == me:
+            raise _error(400, "self", "자기 자신은 평가할 수 없습니다")
+        _lock_post_as_participant(conn, post_id, me)
+        is_member = conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM participants WHERE post_id = %s AND user_id = %s) AS ok",
+            [post_id, ratee],
+        ).fetchone()["ok"]
+        if not is_member:
+            raise _error(400, "invalid_ratee", "이 약속에 함께한 사람만 평가할 수 있어요")
+        appt = conn.execute("SELECT status FROM appointments WHERE post_id = %s", [post_id]).fetchone()
+        if appt is None or appt["status"] != "completed":
+            raise _error(409, "not_completed", "식사 완료를 확인한 뒤에 평가할 수 있어요")
+
+        delta = SCORE_DELTA[body.score]
+        status = "pending_review" if delta < 0 else "applied"
+        try:
+            with conn.transaction():
+                conn.execute(
+                    """INSERT INTO ratings (post_id, rater_id, ratee_id, delta, status)
+                       VALUES (%s, %s, %s, %s, %s)""",
+                    [post_id, me, ratee, delta, status],
+                )
+        except psycopg.errors.UniqueViolation:
+            raise _error(409, "already_rated", "이 약속에서 이미 평가한 사람이에요")
+        if status == "applied" and delta != 0:
+            bapkg = conn.execute(
+                "UPDATE users SET bapkg = LEAST(100, GREATEST(0, bapkg + %s)) WHERE id = %s RETURNING bapkg",
+                [delta, ratee],
+            ).fetchone()["bapkg"]
+        else:
+            bapkg = conn.execute("SELECT bapkg FROM users WHERE id = %s", [ratee]).fetchone()["bapkg"]
+        conn.commit()
+        return {"post_id": post_id, "ratee_id": ratee, "score": body.score, "delta": delta,
+                "status": status, "ratee_bapkg": bapkg}
 
     # 프론트엔드는 API와 같은 출처에서 제공한다 (CORS 설정 불필요).
     # API 라우트를 먼저 등록해야 /api/* 가 정적 파일에 가려지지 않는다.

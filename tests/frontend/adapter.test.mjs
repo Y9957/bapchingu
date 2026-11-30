@@ -125,3 +125,26 @@ test('matchesFrom: 서버가 joined_by_me로 알려준 글만 내 매칭', () =>
   ]);
   assert.deepEqual(ids, [7]);
 });
+
+test('toAppMeal: 지난 약속 = 모집글 모양 + 식사 완료 여부 + 함께 먹은 사람', () => {
+  const m = A.toAppMeal({
+    post: apiPost({ id: 5, meet_at: '2026-11-29T12:00:00+09:00', joined_by_me: true }),
+    appointment_status: 'completed',
+    completed_at: '2026-11-29T13:30:00+09:00',
+    members: [
+      { user_id: 'h', nickname: '현우', emoji: null, department: '사회복지학과', grade: 3, bapkg: 75,
+        my_score: 'bad', my_rating_status: 'pending_review' },
+      { user_id: 'g', nickname: '가은', emoji: '🧑🏻', department: null, grade: null, bapkg: 50,
+        my_score: null, my_rating_status: null },
+    ],
+  }, NOW);
+  assert.equal(m.id, 5);
+  assert.equal(m.past, true);
+  assert.equal(m.date, '11/29(일)');
+  assert.equal(m.meal.completed, true);
+  assert.deepEqual(m.meal.members.map((u) => [u.userId, u.emoji, u.dept, u.myScore, u.myRatingStatus]), [
+    ['h', '🙂', '사회복지학과 · 3학년', 'bad', 'pending_review'],
+    ['g', '🧑🏻', '학과 비공개', null, null],
+  ]);
+  assert.equal(A.toAppMeal({ post: apiPost(), appointment_status: null, members: [] }, NOW).meal.completed, false);
+});

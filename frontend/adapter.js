@@ -122,10 +122,30 @@
     return [...mine, ...apiPosts.map((raw) => toAppPost(raw, now))];
   }
 
+  /** GET /api/me/meals 항목 -> 화면용 지난 약속 (모집글 모양 + 식사 완료 여부 + 함께 먹은 사람) */
+  function toAppMeal(m, now) {
+    return {
+      ...toAppPost(m.post, now),
+      past: true,
+      meal: {
+        completed: m.appointment_status === 'completed',
+        members: (m.members || []).map((u) => ({
+          userId: u.user_id,
+          nickname: u.nickname,
+          emoji: u.emoji || '🙂',
+          dept: deptLabel(u),
+          bapkg: u.bapkg,
+          myScore: u.my_score,
+          myRatingStatus: u.my_rating_status,
+        })),
+      },
+    };
+  }
+
   /** 내가 참여한 글 id 목록 = 서버가 joined_by_me로 알려준 글 */
   function matchesFrom(apiPosts) {
     return apiPosts.filter((p) => p.joined_by_me).map((p) => p.id);
   }
 
-  return { kstParts, dayLabel, slotOf, meetAtFromForm, toAppPost, toAppRestaurant, mergePosts, matchesFrom };
+  return { kstParts, dayLabel, slotOf, meetAtFromForm, toAppPost, toAppRestaurant, mergePosts, matchesFrom, toAppMeal };
 });
