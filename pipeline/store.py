@@ -19,7 +19,7 @@ import psycopg
 
 from . import config
 from .kakao import CollectResult, KakaoClient, Rect, collect
-from .normalize import Place, norm_name, to_place
+from .normalize import Place, core_name, norm_name, second_category, to_place
 
 
 @dataclass
@@ -30,6 +30,7 @@ class Report:
     linked: int = 0
     refreshed: int = 0
     skipped: Counter = field(default_factory=Counter)
+    unmapped: Counter = field(default_factory=Counter)  # 분류 밖으로 건너뛴 곳의 카카오 분류별 수
     missing: list[tuple[int, str]] = field(default_factory=list)
     truncated: int = 0
 
@@ -39,6 +40,7 @@ class Report:
             f"API 호출 {self.requests}회, 받은 장소 {self.fetched}곳",
             f"새 후보 {self.inserted}곳 / 기존 맛집과 연결 {self.linked}곳 / 갱신 {self.refreshed}곳",
             f"건너뜀: {skipped}",
+            *([f"  분류 밖: " + ", ".join(f"{k} {v}" for k, v in self.unmapped.most_common())] if self.unmapped else []),
             f"이번 검색에 없던 활성 맛집: {len(self.missing)}곳"
             + "".join(f"\n  - #{i} {n}" for i, n in self.missing),
         ]
@@ -54,45 +56,67 @@ def apply(conn: psycopg.Connection, result: CollectResult, rect: Rect = config.S
         place, reason = to_place(doc)
         if reason:
             rep.skipped[reason] += 1
+            if reason == "category_unmapped":
+                rep.unmapped[second_category(doc.get("category_name", ""))] += 1
         else:
             places.append(place)
 
-    # 카카오 id가 아직 없는 맛집: 정규화 이름 -> id 목록
-    unlinked: dict[str, list[int]] = {}
-    for rid, name in conn.execute("SELECT id, name FROM restaurants WHERE kakao_place_id IS NULL"):
-        unlinked.setdefault(norm_name(name), []).append(rid)
-
+    # 1) 이미 카카오 id로 연결된 곳은 갱신
+    fresh: list[Place] = []
     for p in places:
         row = conn.execute("SELECT id, status FROM restaurants WHERE kakao_place_id = %s", [p.kakao_id]).fetchone()
-        if row:
-            rid, status = row
-            if status == "suggested":
-                # 아직 아무도 검토하지 않은 후보는 카카오 쪽 최신 값으로 통째로 갱신
-                conn.execute(
-                    """UPDATE restaurants SET name = %s, category = %s, area = %s, source_url = %s,
-                         address = %s, lng = %s, lat = %s, last_seen_at = now() WHERE id = %s""",
-                    [p.name, p.category, p.area, p.url, p.address, p.lng, p.lat, rid])
-            else:
-                # 검토를 거친 곳: 이름·분류·지역·출처 링크는 사람이 정한 값이므로 위치 정보만 갱신
-                conn.execute(
-                    "UPDATE restaurants SET address = %s, lng = %s, lat = %s, last_seen_at = now() WHERE id = %s",
-                    [p.address, p.lng, p.lat, rid])
-            rep.refreshed += 1
+        if not row:
+            fresh.append(p)
             continue
-
-        same = unlinked.get(norm_name(p.name), [])
-        if len(same) == 1:
+        rid, status = row
+        if status == "suggested":
+            # 아직 아무도 검토하지 않은 후보는 카카오 쪽 최신 값으로 통째로 갱신
             conn.execute(
-                """UPDATE restaurants SET kakao_place_id = %s, address = %s, lng = %s, lat = %s,
-                     last_seen_at = now() WHERE id = %s""",
-                [p.kakao_id, p.address, p.lng, p.lat, same[0]])
-            unlinked.pop(norm_name(p.name))
-            rep.linked += 1
-            continue
-        if len(same) > 1:
-            rep.skipped["ambiguous_name"] += 1
-            continue
+                """UPDATE restaurants SET name = %s, category = %s, area = %s, source_url = %s,
+                     address = %s, lng = %s, lat = %s, last_seen_at = now() WHERE id = %s""",
+                [p.name, p.category, p.area, p.url, p.address, p.lng, p.lat, rid])
+        else:
+            # 검토를 거친 곳: 이름·분류·지역·출처 링크는 사람이 정한 값이므로 위치 정보만 갱신
+            conn.execute(
+                "UPDATE restaurants SET address = %s, lng = %s, lat = %s, last_seen_at = now() WHERE id = %s",
+                [p.address, p.lng, p.lat, rid])
+        rep.refreshed += 1
 
+    # 2) 카카오 id가 없는 기존 맛집과 이름으로 연결. 먼저 정규화 이름이 정확히 같은 곳,
+    #    다음으로 지점명('경성대', '부산점' 등)을 뗀 이름이 같은 곳. 지점명을 뗀 비교는 기존 맛집 쪽에서도,
+    #    이번에 받은 장소 쪽에서도 그 이름이 딱 하나일 때만 쓴다 (같은 체인 두 지점을 잘못 잇지 않게).
+    unlinked = dict(conn.execute("SELECT id, name FROM restaurants WHERE kakao_place_id IS NULL").fetchall())
+
+    def link(p: Place, rid: int) -> None:
+        conn.execute(
+            """UPDATE restaurants SET kakao_place_id = %s, address = %s, lng = %s, lat = %s,
+                 last_seen_at = now() WHERE id = %s""",
+            [p.kakao_id, p.address, p.lng, p.lat, rid])
+        del unlinked[rid]
+        rep.linked += 1
+
+    rest: list[Place] = []
+    for p in fresh:
+        same = [rid for rid, name in unlinked.items() if norm_name(name) == norm_name(p.name)]
+        if len(same) == 1:
+            link(p, same[0])
+        elif len(same) > 1:
+            rep.skipped["ambiguous_name"] += 1
+        else:
+            rest.append(p)
+
+    place_cores = Counter(core_name(p.name) for p in places)
+    new: list[Place] = []
+    for p in rest:
+        core = core_name(p.name)
+        same = [rid for rid, name in unlinked.items() if core_name(name) == core]
+        if len(same) == 1 and place_cores[core] == 1:
+            link(p, same[0])
+        else:
+            new.append(p)
+
+    # 3) 나머지는 검토 대기 후보로
+    for p in new:
         cur = conn.execute(
             """INSERT INTO restaurants (source_key, name, area, category, source_url, status, collected_at,
                                         kakao_place_id, address, lng, lat, last_seen_at)
@@ -141,6 +165,7 @@ def run_collection(conn: psycopg.Connection, client: KakaoClient, rect: Rect = c
                                         linked, refreshed, skipped, missing)
            VALUES (%s, now(), 'succeeded', %s, %s, %s, %s, %s, %s, %s)""",
         [started, rep.requests, rep.fetched, rep.inserted, rep.linked, rep.refreshed,
-         json.dumps(dict(rep.skipped)), len(rep.missing)])
+         json.dumps({**rep.skipped, **({"unmapped_by_category": dict(rep.unmapped)} if rep.unmapped else {})},
+                    ensure_ascii=False), len(rep.missing)])
     conn.commit()
     return rep

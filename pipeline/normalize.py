@@ -27,6 +27,23 @@ def norm_name(name: str) -> str:
     return re.sub(r"[^0-9a-z가-힣]", "", s)
 
 
+# 시드와 카카오가 서로 다르게 붙이는 지점명. 이름 끝에 붙은 이런 단어는 떼고 비교한다.
+BRANCH_WORDS = {"경성대", "부경대", "경성대부경대", "경성부경", "대연", "대연동", "부산", "남구", "본점"}
+
+
+def core_name(name: str) -> str:
+    """'겐로쿠우동 경성대' 와 '겐로쿠우동 부산점' -> 둘 다 '겐로쿠우동'. 첫 단어는 떼지 않는다."""
+    tokens = name.split()
+    while len(tokens) > 1 and (norm_name(tokens[-1]).endswith("점") or norm_name(tokens[-1]) in BRANCH_WORDS):
+        tokens.pop()
+    return norm_name(" ".join(tokens))
+
+
+def second_category(category_name: str) -> str:
+    parts = [p.strip() for p in category_name.split(">")]
+    return parts[1] if len(parts) > 1 else "(없음)"
+
+
 def map_category(category_name: str) -> tuple[str | None, str | None]:
     """(앱 분류, 건너뛴 이유) 중 하나만 채워서 돌려준다."""
     parts = [p.strip() for p in category_name.split(">")]

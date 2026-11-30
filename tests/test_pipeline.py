@@ -14,7 +14,7 @@ import pytest
 from pipeline import config, review, store
 from pipeline.__main__ import main
 from pipeline.kakao import KakaoAuthError, KakaoClient, KakaoError, collect
-from pipeline.normalize import guess_area, map_category, norm_name, to_place
+from pipeline.normalize import core_name, guess_area, map_category, norm_name, to_place
 
 KEY = "test-key-not-real"
 X1, Y1, X2, Y2 = config.SEARCH_RECT
@@ -101,6 +101,22 @@ def test_norm_name_ignores_spaces_case_and_symbols():
     assert norm_name("창춘마라면관&마라탕") == "창춘마라면관마라탕"
 
 
+@pytest.mark.parametrize("a,b", [
+    ("겐로쿠우동 경성대", "겐로쿠우동 부산점"),
+    ("1953형제돼지국밥 본점", "1953 형제돼지국밥"),
+    ("텐달러 스테이크 앤 파스타 대연본점", "텐달러스테이크앤파스타"),
+    ("정우식당 경성대부경대", "정우식당"),
+])
+def test_core_name_strips_branch_words(a, b):
+    assert core_name(a) == core_name(b)
+
+
+def test_core_name_keeps_first_word_and_real_differences():
+    assert core_name("부산점") == "부산점"                       # 첫 단어는 떼지 않는다
+    assert core_name("코이요스시 경성대") != core_name("코이요 부산본점")
+    assert core_name("알천 대연동") != core_name("알천순대곱창전골전문점 알천본점")
+
+
 def test_to_place_and_area_guess():
     x, y = config.AREAS["경성대 주변"]
     p, reason = to_place(doc(1, x=x, y=y + 0.0001))
@@ -163,7 +179,7 @@ SEED_NAME = "거창맷돌순두부"  # 시드에 있는 맛집 (가격 10000원,
 
 
 def places_fixture():
-    return [doc(1, name=SEED_NAME), doc(2, name="새로생긴 국밥"), doc(3, name="알천"),
+    return [doc(1, name=SEED_NAME), doc(2, name="새로생긴 국밥"), doc(3, name="알천순대곱창전골전문점 알천본점"),
             doc(4, name="동네호프", category="음식점 > 술집 > 호프,요리주점"),
             doc(5, name="쌀국수집", category="음식점 > 아시아음식 > 베트남음식"),
             doc(6, name="고기굽는집", category="음식점 > 한식 > 육류,고기 > 삼겹살")]
@@ -191,8 +207,10 @@ def test_first_run_links_seed_and_adds_candidates(clean, conn, client):
     names = [r["name"] for r in client.get("/api/restaurants").json()]
     assert len(names) == 43 and "새로생긴 국밥" not in names
 
+    assert rep.unmapped == {"아시아음식": 1}
     run = conn.execute("SELECT status, inserted, linked, skipped FROM collection_runs").fetchall()
-    assert run == [("succeeded", 3, 1, {"bar": 1, "category_unmapped": 1})]
+    assert run == [("succeeded", 3, 1, {"bar": 1, "category_unmapped": 1,
+                                         "unmapped_by_category": {"아시아음식": 1}})]
 
 
 def test_second_run_is_idempotent(clean, conn):
@@ -252,9 +270,9 @@ def candidates(clean, conn):
 
 
 def test_export_lists_candidates_with_duplicate_hint(candidates, conn):
-    assert set(candidates) == {"새로생긴 국밥", "알천", "고기굽는집"}
+    assert set(candidates) == {"새로생긴 국밥", "알천순대곱창전골전문점 알천본점", "고기굽는집"}
     seed = conn.execute("SELECT id FROM restaurants WHERE name = '알천 대연동'").fetchone()[0]
-    assert candidates["알천"]["possible_duplicate"] == f"{seed}:알천 대연동"
+    assert candidates["알천순대곱창전골전문점 알천본점"]["possible_duplicate"] == f"{seed}:알천 대연동"
     assert candidates["새로생긴 국밥"]["possible_duplicate"] == ""
 
 
@@ -277,7 +295,7 @@ def test_approve_without_price_is_shown_but_not_in_budget_filter(candidates, con
 
 def test_merge_moves_kakao_link_to_existing_restaurant(candidates, conn):
     seed_id = conn.execute("SELECT id FROM restaurants WHERE name = '알천 대연동'").fetchone()[0]
-    cand = candidates["알천"]
+    cand = candidates["알천순대곱창전골전문점 알천본점"]
     review.apply_rows(conn, [{**cand, "action": f"merge:{seed_id}"}])
     conn.commit()
     assert restaurant(conn, id=cand["id"]) is None
@@ -288,7 +306,7 @@ def test_merge_moves_kakao_link_to_existing_restaurant(candidates, conn):
 def test_invalid_review_applies_nothing(candidates, conn):
     rows = [{**candidates["새로생긴 국밥"], "action": "approve", "price_krw": "9000"},  # 올바름
             {**candidates["고기굽는집"], "action": "approve", "category": "디저트", "price_krw": "-1"},
-            {**candidates["알천"], "action": "delete"},
+            {**candidates["알천순대곱창전골전문점 알천본점"], "action": "delete"},
             {"id": "999999", "action": "reject"}]
     with pytest.raises(review.ReviewError) as e:
         review.apply_rows(conn, rows)
@@ -338,3 +356,26 @@ def test_ambiguous_name_is_not_linked(clean, conn):
     rep = store.run_collection(conn, client_for(FakeKakao([doc(1, name="중복 식당")])))
     assert rep.linked == 0 and rep.inserted == 0 and rep.skipped == {"ambiguous_name": 1}
     assert conn.execute("SELECT count(*) FROM restaurants WHERE kakao_place_id IS NOT NULL").fetchone()[0] == 0
+
+
+def test_branch_name_links_only_when_unique_on_both_sides(clean, conn):
+    """'겐로쿠우동 경성대'(시드)와 카카오 '겐로쿠우동 부산점'은 지점명을 떼면 같아 연결된다.
+    같은 체인 두 지점이 함께 잡히면 어느 쪽인지 모르므로 연결하지 않는다."""
+    seed = "겐로쿠우동 경성대"
+    rep = store.run_collection(conn, client_for(FakeKakao([doc(1, name="겐로쿠우동 부산점")])))
+    assert rep.linked == 1 and restaurant(conn, name=seed)[7] == "9000001"
+
+    conn.execute("UPDATE restaurants SET kakao_place_id = NULL WHERE name = %s", [seed])
+    conn.execute("DELETE FROM restaurants WHERE source_key LIKE 'kakao:%'")
+    conn.commit()
+    rep = store.run_collection(conn, client_for(FakeKakao(
+        [doc(11, name="겐로쿠우동 부산점"), doc(12, name="겐로쿠우동 대연점")])))
+    assert rep.linked == 0 and rep.inserted == 2 and restaurant(conn, name=seed)[7] is None
+
+
+def test_exact_name_wins_over_branch_name(clean, conn):
+    """정확히 같은 이름이 있으면 그쪽에 연결하고, 지점명만 같은 다른 장소는 새 후보가 된다."""
+    seed = "영진돼지국밥 경성부경점"
+    rep = store.run_collection(conn, client_for(FakeKakao(
+        [doc(21, name="영진돼지국밥 대연점"), doc(22, name=seed)])))
+    assert restaurant(conn, name=seed)[7] == "9000022" and rep.linked == 1 and rep.inserted == 1
