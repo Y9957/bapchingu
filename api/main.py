@@ -1,4 +1,4 @@
-"""밥친구 읽기 API (2단계).
+"""밥친구 API (2단계 읽기 + 3단계 참여).
 
 실행:
     uvicorn api.main:app --reload
@@ -10,22 +10,26 @@
     GET /api/posts               모집글 목록 (기본: 앞으로의 약속 중 모집 중·마감)
     GET /api/posts/{post_id}     모집글 하나
     GET /api/restaurants         맛집 목록 (지역·음식·1인 예산 필터)
+    POST /api/guests             게스트 계정 만들기 -> 토큰 발급
+    POST /api/posts/{post_id}/join  모집글 참여 (Authorization: Bearer <토큰>)
 
-쓰기(참여, 예약금, 평가)는 3단계 범위라 아직 없다.
+차단·평가·예약금 쓰기 API는 아직 없다 (README의 3단계 순서 참고).
 """
+import hashlib
 import os
+import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
 import psycopg
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATABASE_URL = "postgresql://bap:bap@localhost:5432/bapchingu"
@@ -63,6 +67,7 @@ class Post(BaseModel):
     status: PostStatus
     topics: list[str]
     host: Host
+    joined_by_me: bool             # 토큰을 보낸 경우에만 true가 될 수 있다
 
 
 class Restaurant(BaseModel):
@@ -78,6 +83,26 @@ class Restaurant(BaseModel):
     source_url: str | None
     status: str
     votes: int
+
+
+class GuestIn(BaseModel):
+    nickname: str = Field(min_length=1, max_length=20)
+    department: str | None = Field(None, max_length=40)
+
+
+class GuestOut(BaseModel):
+    user_id: str
+    nickname: str
+    token: str                     # 이때 한 번만 돌려준다. 서버에는 해시만 남는다
+
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _error(status_code: int, code: str, message: str) -> HTTPException:
+    """프론트엔드가 code로 분기할 수 있게 오류 본문을 {code, message}로 통일한다."""
+    return HTTPException(status_code=status_code, detail={"code": code, "message": message})
 
 
 # --- DB 연결 -----------------------------------------------------------------
@@ -108,11 +133,24 @@ def create_app(database_url: str | None = None) -> FastAPI:
         finally:
             pool.close()
 
-    app = FastAPI(title="밥친구 API", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="밥친구 API", version="0.3.0", lifespan=lifespan)
 
     def get_conn(request: Request):
         with request.app.state.pool.connection() as conn:
             yield conn
+
+    def current_user_id(conn: psycopg.Connection, authorization: str | None) -> str | None:
+        """Authorization: Bearer <토큰> -> user_id. 헤더가 없으면 None, 잘못된 토큰이면 401."""
+        if not authorization:
+            return None
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not token:
+            raise _error(401, "invalid_token", "인증 토큰 형식이 올바르지 않습니다")
+        row = conn.execute("SELECT user_id::text AS user_id FROM sessions WHERE token_hash = %s",
+                           [_hash_token(token)]).fetchone()
+        if row is None:
+            raise _error(401, "invalid_token", "알 수 없는 토큰입니다. 게스트 계정을 다시 만들어 주세요")
+        return row["user_id"]
 
     @app.exception_handler(psycopg.OperationalError)
     async def db_unavailable(_: Request, exc: psycopg.OperationalError):
@@ -136,7 +174,9 @@ def create_app(database_url: str | None = None) -> FastAPI:
         upcoming: bool = Query(True, description="true면 지금 이후의 약속만"),
         limit: int = Query(100, ge=1, le=200),
         offset: int = Query(0, ge=0),
+        authorization: str | None = Header(None),
     ):
+        me = _optional_user(conn, authorization)
         where, params = [], []
         if status:
             where.append("p.status = %s")
@@ -146,12 +186,14 @@ def create_app(database_url: str | None = None) -> FastAPI:
         if upcoming:
             where.append("p.meet_at >= now()")
         sql = POST_SELECT + " WHERE " + " AND ".join(where) + " ORDER BY p.meet_at, p.id LIMIT %s OFFSET %s"
-        rows = conn.execute(sql, [*params, limit, offset]).fetchall()
+        rows = conn.execute(sql, [me, *params, limit, offset]).fetchall()
         return [_post(r) for r in rows]
 
     @app.get("/api/posts/{post_id}", response_model=Post)
-    def get_post(post_id: int, conn: psycopg.Connection = Depends(get_conn)):
-        row = conn.execute(POST_SELECT + " WHERE p.id = %s", [post_id]).fetchone()
+    def get_post(post_id: int, conn: psycopg.Connection = Depends(get_conn),
+                 authorization: str | None = Header(None)):
+        me = _optional_user(conn, authorization)
+        row = conn.execute(POST_SELECT + " WHERE p.id = %s", [me, post_id]).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="모집글을 찾을 수 없습니다")
         return _post(row)
@@ -184,6 +226,58 @@ def create_app(database_url: str | None = None) -> FastAPI:
         """
         return conn.execute(sql, params).fetchall()
 
+    def _optional_user(conn, authorization):
+        # 읽기는 토큰 없이도 된다. 토큰이 만료·삭제됐어도(예: DB 재적재) 목록은 보여준다.
+        try:
+            return current_user_id(conn, authorization)
+        except HTTPException:
+            return None
+
+    # --- 쓰기 (3단계) --------------------------------------------------------
+
+    @app.post("/api/guests", response_model=GuestOut, status_code=201)
+    def create_guest(body: GuestIn, conn: psycopg.Connection = Depends(get_conn)):
+        """학교 인증 전 단계의 익명 계정. 이메일 등 개인정보는 받지 않는다."""
+        token = secrets.token_urlsafe(32)
+        user = conn.execute(
+            """INSERT INTO users (nickname, emoji, department) VALUES (%s, '🙂', %s)
+               RETURNING id::text AS id, nickname""",
+            [body.nickname.strip(), (body.department or "").strip() or None],
+        ).fetchone()
+        conn.execute("INSERT INTO sessions (token_hash, user_id) VALUES (%s, %s)",
+                     [_hash_token(token), user["id"]])
+        return {"user_id": user["id"], "nickname": user["nickname"], "token": token}
+
+    @app.post("/api/posts/{post_id}/join", response_model=Post,
+              responses={401: {}, 404: {}, 409: {"description": "full / already_joined / closed / past"}})
+    def join_post(post_id: int, conn: psycopg.Connection = Depends(get_conn),
+                  authorization: str | None = Header(None)):
+        me = current_user_id(conn, authorization)
+        if me is None:
+            raise _error(401, "login_required", "참여하려면 게스트 계정이 필요합니다")
+
+        # 글을 잠그고 상태를 확인한다. 정원 확인은 participants 트리거가 같은 잠금 아래에서 한다.
+        post = conn.execute(
+            "SELECT status, meet_at < now() AS is_past FROM posts WHERE id = %s FOR UPDATE", [post_id]
+        ).fetchone()
+        if post is None:
+            raise _error(404, "not_found", "모집글을 찾을 수 없습니다")
+        if post["status"] in ("closed", "cancelled"):
+            raise _error(409, "closed", "모집이 끝난 글입니다")
+        if post["is_past"]:
+            raise _error(409, "past", "이미 지난 약속입니다")
+        try:
+            with conn.transaction():  # savepoint: 실패해도 아래에서 오류 응답을 만들 수 있게
+                conn.execute("INSERT INTO participants (post_id, user_id) VALUES (%s, %s)", [post_id, me])
+        except psycopg.errors.UniqueViolation:
+            raise _error(409, "already_joined", "이미 참여한 모집글입니다")
+        except psycopg.errors.CheckViolation as e:
+            if e.diag.constraint_name == "participants_capacity":
+                raise _error(409, "full", "정원이 다 찼습니다")
+            raise
+        row = conn.execute(POST_SELECT + " WHERE p.id = %s", [me, post_id]).fetchone()
+        return _post(row)
+
     # 프론트엔드는 API와 같은 출처에서 제공한다 (CORS 설정 불필요).
     # API 라우트를 먼저 등록해야 /api/* 가 정적 파일에 가려지지 않는다.
     app.mount("/", StaticFiles(directory=ROOT / "frontend", html=True), name="frontend")
@@ -194,7 +288,9 @@ POST_SELECT = """
     SELECT p.id, p.title, p.description, p.place_text, p.meet_at, p.capacity, p.joined,
            p.match_type, p.status, p.topics,
            r.id AS restaurant_id, r.name AS restaurant_name,
-           u.id::text AS host_id, u.nickname, u.emoji, u.department, u.grade, u.bapkg
+           u.id::text AS host_id, u.nickname, u.emoji, u.department, u.grade, u.bapkg,
+           EXISTS (SELECT 1 FROM participants me
+                   WHERE me.post_id = p.id AND me.user_id = %s::uuid) AS joined_by_me
     FROM post_summary p
     JOIN users u ON u.id = p.host_id
     LEFT JOIN restaurants r ON r.id = p.restaurant_id
@@ -219,6 +315,7 @@ def _post(r: dict) -> dict:
             "id": r["host_id"], "nickname": r["nickname"], "emoji": r["emoji"],
             "department": r["department"], "grade": r["grade"], "bapkg": r["bapkg"],
         },
+        "joined_by_me": r["joined_by_me"],
     }
 
 

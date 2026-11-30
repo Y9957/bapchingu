@@ -104,15 +104,23 @@ test('meetAtFromForm: 오늘/내일 + 시각 -> KST ISO', () => {
   assert.equal(A.meetAtFromForm('내일', '12:00', lastDay), '2027-01-01T12:00:00+09:00');
 });
 
-test('mergePosts: 내가 만든 글을 앞에 두고, 이 기기에서 참여한 글은 인원 +1 (정원 초과 없음)', () => {
+test('mergePosts: 내가 만든 글을 앞에 두고, 인원은 서버 값을 그대로 쓴다', () => {
   const mine = { id: -1, mine: true, date: '오늘', meetAt: '2026-12-01T12:00:00+09:00', joined: 1, max: 2 };
   const stale = { id: 999, mine: false }; // 예전에 받은 서버 글은 버린다
   const posts = A.mergePosts(
-    [apiPost({ id: 7, joined: 3, capacity: 4 }), apiPost({ id: 8, joined: 4, capacity: 4 })],
-    [mine, stale], [7, 8], NOW,
+    [apiPost({ id: 7, joined: 3, capacity: 4, joined_by_me: true }), apiPost({ id: 8, joined: 4, capacity: 4 })],
+    [mine, stale], NOW,
   );
   assert.deepEqual(posts.map((p) => p.id), [-1, 7, 8]);
   assert.equal(posts[0].date, '내일'); // 저장된 '오늘'이 아니라 meetAt 기준으로 다시 계산
-  assert.equal(posts[1].joined, 4);
-  assert.equal(posts[2].joined, 4); // 이미 꽉 찬 글은 그대로
+  assert.equal(posts[1].joined, 3);    // 화면에서 임의로 +1 하지 않는다
+  assert.equal(posts[1].joinedByMe, true);
+  assert.equal(posts[2].joinedByMe, false);
+});
+
+test('matchesFrom: 서버가 joined_by_me로 알려준 글만 내 매칭', () => {
+  const ids = A.matchesFrom([
+    apiPost({ id: 7, joined_by_me: true }), apiPost({ id: 8, joined_by_me: false }), apiPost({ id: 9 }),
+  ]);
+  assert.deepEqual(ids, [7]);
 });

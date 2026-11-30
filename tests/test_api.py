@@ -34,7 +34,8 @@ def test_posts_sorted_by_meet_at(client):
 def test_post_shape_and_no_private_fields(client):
     p = client.get("/api/posts", params={"limit": 1}).json()[0]
     assert set(p) == {"id", "title", "description", "place", "restaurant", "meet_at", "capacity",
-                      "joined", "match_type", "status", "topics", "host"}
+                      "joined", "match_type", "status", "topics", "host", "joined_by_me"}
+    assert p["joined_by_me"] is False  # 토큰 없이 조회하면 항상 false
     assert set(p["host"]) == {"id", "nickname", "emoji", "department", "grade", "bapkg"}
     assert "email" not in p["host"]
 

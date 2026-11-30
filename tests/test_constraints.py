@@ -49,13 +49,24 @@ def test_duplicate_vote_rejected(tx):
         tx.execute("INSERT INTO restaurant_votes (restaurant_id, user_id) VALUES (%s, %s)", [rid, uid])
 
 
+def test_participant_over_capacity_rejected_by_db(tx):
+    """앱 코드를 거치지 않고 DB에 직접 넣어도 정원을 넘을 수 없다 (participants_capacity 트리거)."""
+    post_id = _one(tx, "SELECT id FROM post_summary WHERE joined = capacity LIMIT 1")[0]
+    user = _one(tx, """SELECT id FROM users u WHERE NOT EXISTS
+                       (SELECT 1 FROM participants p WHERE p.post_id = %s AND p.user_id = u.id) LIMIT 1""",
+                [post_id])[0]
+    with pytest.raises(psycopg.errors.CheckViolation) as e:
+        tx.execute("INSERT INTO participants (post_id, user_id) VALUES (%s, %s)", [post_id, user])
+    assert e.value.diag.constraint_name == "participants_capacity"
+
+
 def test_load_seed_is_idempotent(db_url):
     """적재를 한 번 더 돌려도 건수가 같아야 한다."""
     from conftest import BASE_DATE
     import load_seed
 
     count = "SELECT (SELECT count(*) FROM posts), (SELECT count(*) FROM participants), " \
-            "(SELECT count(*) FROM restaurants), (SELECT count(*) FROM users)"
+            "(SELECT count(*) FROM restaurants), (SELECT count(*) FROM users WHERE is_demo)"
     with psycopg.connect(db_url) as c:
         before = c.execute(count).fetchone()
         load_seed.load(c, BASE_DATE)

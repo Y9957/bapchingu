@@ -86,6 +86,7 @@
       desc: p.description || '',
       demoRiceBase: p.host.bapkg,
       status: p.status,
+      joinedByMe: !!p.joined_by_me,
       mine: false,
     };
   }
@@ -110,21 +111,20 @@
 
   /**
    * API 모집글과 이 기기에서 만든 모집글(mine)을 합친다.
-   * 참여(쓰기 API)는 3단계라서, 이 기기에서 참여한 글은 인원을 화면에서만 +1 한다.
+   * 참여 인원은 서버 값 그대로 쓴다 (3단계부터 참여가 서버에 저장된다).
    */
-  function mergePosts(apiPosts, localPosts, matches, now) {
+  function mergePosts(apiPosts, localPosts, now) {
     const mine = (localPosts || []).filter((p) => p.mine).map((p) => ({
       ...p,
       date: p.meetAt ? dayLabel(p.meetAt, now) : p.date,
     }));
-    const joinedHere = new Set(matches || []);
-    const remote = apiPosts.map((raw) => {
-      const p = toAppPost(raw, now);
-      if (joinedHere.has(p.id) && p.joined < p.max) p.joined += 1;
-      return p;
-    });
-    return [...mine, ...remote];
+    return [...mine, ...apiPosts.map((raw) => toAppPost(raw, now))];
   }
 
-  return { kstParts, dayLabel, slotOf, meetAtFromForm, toAppPost, toAppRestaurant, mergePosts };
+  /** 내가 참여한 글 id 목록 = 서버가 joined_by_me로 알려준 글 */
+  function matchesFrom(apiPosts) {
+    return apiPosts.filter((p) => p.joined_by_me).map((p) => p.id);
+  }
+
+  return { kstParts, dayLabel, slotOf, meetAtFromForm, toAppPost, toAppRestaurant, mergePosts, matchesFrom };
 });

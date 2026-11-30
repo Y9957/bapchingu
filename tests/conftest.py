@@ -61,3 +61,63 @@ def client(db_url):
 def conn(db_url):
     with psycopg.connect(db_url) as c:
         yield c
+
+
+@pytest.fixture(scope="session")
+def live_server(db_url):
+    """실제 uvicorn 서버를 스레드로 띄운다. 동시 요청 테스트는 TestClient가 아니라 진짜 HTTP로 한다."""
+    import socket
+    import threading
+    import time
+
+    import uvicorn
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(create_app(db_url), host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if server.started:
+            break
+        time.sleep(0.05)
+    assert server.started, "테스트 서버가 시작되지 않았습니다"
+    yield f"http://127.0.0.1:{port}"
+    server.should_exit = True
+    thread.join(timeout=5)
+
+
+@pytest.fixture
+def make_post(conn):
+    """테스트 전용 모집글을 만든다 (호스트 1명 + 데모 참여자 joined-1명). 끝나면 지운다."""
+    created = []
+
+    def _make(capacity: int, joined: int = 1, status: str | None = None, hours_from_now: float = 24):
+        host = conn.execute(
+            "INSERT INTO users (nickname, is_demo) VALUES ('테스트호스트', true) RETURNING id"
+        ).fetchone()[0]
+        match_type = "one_to_one" if capacity == 2 else "group"
+        pid = conn.execute(
+            """INSERT INTO posts (host_id, title, meet_at, capacity, match_type)
+               VALUES (%s, '테스트 모집글', now() + make_interval(secs => %s), %s, %s) RETURNING id""",
+            [host, hours_from_now * 3600, capacity, match_type],
+        ).fetchone()[0]
+        members = [host] + [r[0] for r in conn.execute(
+            "INSERT INTO users (nickname, is_demo) SELECT '테스트참여자', true FROM generate_series(1, %s) RETURNING id",
+            [joined - 1],
+        ).fetchall()]
+        for u in members:
+            conn.execute("INSERT INTO participants (post_id, user_id) VALUES (%s, %s)", [pid, u])
+        if status:
+            conn.execute("UPDATE posts SET status = %s WHERE id = %s", [status, pid])
+        conn.commit()
+        created.append(pid)
+        return pid
+
+    yield _make
+    conn.rollback()
+    for pid in created:
+        conn.execute("DELETE FROM posts WHERE id = %s", [pid])
+    conn.execute("DELETE FROM users WHERE nickname IN ('테스트호스트', '테스트참여자')")
+    conn.commit()

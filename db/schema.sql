@@ -3,7 +3,8 @@
 -- 다시 실행해도 되도록 맨 위에서 전부 지운다. (개발용)
 
 DROP TABLE IF EXISTS feedback, restaurant_votes, saved_friends, reports, blocks,
-  ratings, messages, appointments, participants, posts, free_slots, restaurants, users CASCADE;
+  ratings, messages, appointments, participants, posts, free_slots, restaurants, sessions, users CASCADE;
+DROP FUNCTION IF EXISTS enforce_capacity() CASCADE;
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;  -- gen_random_uuid()
 
@@ -21,6 +22,14 @@ CREATE TABLE users (
   is_demo      BOOLEAN NOT NULL DEFAULT false,
   verified_at  TIMESTAMPTZ,                 -- NULL이면 학교 인증 전
   created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 게스트 세션 (3단계). 학교 인증을 붙이기 전까지 브라우저마다 익명 계정을 하나 만들고
+-- 토큰으로 구분한다. 토큰 원문은 저장하지 않고 SHA-256 해시만 저장한다.
+CREATE TABLE sessions (
+  token_hash  TEXT PRIMARY KEY,
+  user_id     UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE free_slots (
@@ -76,6 +85,34 @@ CREATE TABLE participants (
   joined_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (post_id, user_id)
 );
+
+-- 정원 초과 방지 (3단계). 앱 코드가 '남은 자리 확인 -> 추가'를 하면, 두 사람이 동시에
+-- 마지막 자리를 확인하고 둘 다 들어오는 경쟁 상태가 생긴다. 그래서 DB가 직접 막는다.
+-- 모집글 행을 잠근(FOR UPDATE) 뒤 인원을 세므로, 같은 글에 대한 참여는 한 번에 하나씩 처리된다.
+-- 마지막 자리가 차면 상태를 'full'로 바꿔 status와 실제 인원이 어긋나지 않게 한다.
+CREATE FUNCTION enforce_capacity() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  cap SMALLINT;
+  n   INTEGER;
+BEGIN
+  SELECT capacity INTO cap FROM posts WHERE id = NEW.post_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN NEW;  -- 없는 글이면 외래키 제약이 거부한다
+  END IF;
+  SELECT count(*) INTO n FROM participants WHERE post_id = NEW.post_id;
+  IF n >= cap THEN
+    RAISE EXCEPTION '모집글 %의 정원(%명)이 찼습니다', NEW.post_id, cap
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'participants_capacity';
+  END IF;
+  IF n + 1 = cap THEN
+    UPDATE posts SET status = 'full' WHERE id = NEW.post_id AND status = 'open';
+  END IF;
+  RETURN NEW;
+END $$;
+
+CREATE TRIGGER participants_capacity
+  BEFORE INSERT ON participants
+  FOR EACH ROW EXECUTE FUNCTION enforce_capacity();
 
 -- 예약금 예치, 확정, 식사 완료를 상태 하나로 관리한다 (상태 머신).
 CREATE TABLE appointments (
