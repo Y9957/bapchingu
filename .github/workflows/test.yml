@@ -27,4 +27,4 @@ jobs:
           node-version: "22"
       - run: pip install -r requirements-dev.txt
       - run: pytest
-      - run: node --test tests/frontend/
+      - run: node --test "tests/frontend/*.test.mjs"

@@ -95,7 +95,7 @@ DB 접속 주소는 `DATABASE_URL` 환경 변수로 바꿀 수 있다 (`.env.exa
 
 ```powershell
 pytest                      # 32개: API 26개 + DB 제약·적재 멱등성 6개. 실제 PostgreSQL에 bapchingu_test DB를 새로 만들어 사용
-node --test tests/frontend/ # adapter.js 10개
+node --test "tests/frontend/*.test.mjs" # adapter.js 10개
 ```
 
 pytest는 docker compose의 DB 컨테이너에 별도 DB(`bapchingu_test`)를 만들어 쓰므로 개발용 DB는 건드리지 않는다.

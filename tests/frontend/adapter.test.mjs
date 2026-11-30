@@ -1,4 +1,4 @@
-// frontend/adapter.js 단위 테스트. 실행: node --test tests/frontend/
+// frontend/adapter.js 단위 테스트. 실행: node --test "tests/frontend/*.test.mjs"
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
