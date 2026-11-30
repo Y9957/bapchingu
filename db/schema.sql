@@ -2,7 +2,7 @@
 -- 외래키가 가리키는 테이블이 먼저 만들어지도록 순서를 맞췄다.
 -- 다시 실행해도 되도록 맨 위에서 전부 지운다. (개발용)
 
-DROP TABLE IF EXISTS feedback, restaurant_votes, saved_friends, reports, blocks,
+DROP TABLE IF EXISTS events, feedback, restaurant_votes, saved_friends, reports, blocks,
   ratings, messages, deposits, appointments, participants, posts, free_slots, restaurants, sessions, users CASCADE;
 DROP FUNCTION IF EXISTS enforce_capacity() CASCADE;
 
@@ -205,6 +205,25 @@ CREATE TABLE feedback (
   bad          TEXT,
   created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- 6. 이벤트 로그 (4단계) -------------------------------------------------
+-- 퍼널 분석용 기록. 두 종류가 있다.
+--   server: 참여·예치·확정·식사 완료·평가·차단처럼 '성공한 쓰기'. API가 같은 트랜잭션에서 남기므로
+--           동작이 실패하면 기록도 남지 않고, 화면에서 이 이름으로 가짜 기록을 보낼 수 없다.
+--   client: 앱 열기, 탭 보기, 모집글 상세 보기처럼 서버가 알 수 없는 화면 동작. 정해진 이름만 받는다.
+-- 이름·이메일·IP 같은 개인정보는 남기지 않는다. visitor_id는 브라우저가 만든 무작위 UUID다.
+CREATE TABLE events (
+  id           BIGSERIAL PRIMARY KEY,
+  occurred_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  source       TEXT NOT NULL CHECK (source IN ('server', 'client')),
+  name         TEXT NOT NULL CHECK (name ~ '^[a-z_]{3,40}$'),
+  visitor_id   UUID,                                   -- 게스트 계정을 만들기 전의 방문자도 구분
+  user_id      UUID REFERENCES users(id) ON DELETE SET NULL,
+  post_id      BIGINT REFERENCES posts(id) ON DELETE SET NULL,
+  props        JSONB NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(props) = 'object' AND length(props::text) <= 500)
+);
+CREATE INDEX events_name_time ON events (name, occurred_at);
+CREATE INDEX events_visitor ON events (visitor_id, occurred_at);
 
 -- 조회용 뷰: 참여 인원은 계산해서 보여준다.
 CREATE VIEW post_summary AS

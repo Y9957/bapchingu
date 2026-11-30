@@ -1,4 +1,4 @@
-"""밥친구 API (2단계 읽기 + 3단계 참여).
+"""밥친구 API (2단계 읽기, 3단계 쓰기, 4단계 이벤트 로깅).
 
 실행:
     uvicorn api.main:app --reload
@@ -18,14 +18,21 @@
     POST /api/posts/{post_id}/confirm               모두 예치하면 약속 확정
     POST /api/posts/{post_id}/complete              식사 완료 확인 (확정된 약속만) -> 예약금 반환
     POST /api/posts/{post_id}/ratings               함께 식사한 사람 평가
+    POST /api/events                                화면 이벤트 기록 (정해진 이름만)
+
+이벤트 로깅 (4단계):
+    쓰기 엔드포인트는 성공했을 때 같은 트랜잭션 안에서 server 이벤트를 남긴다 (log_event).
+    요청 헤더 X-Visitor-Id(브라우저가 만든 무작위 UUID)가 있으면 함께 기록해 방문자 단위 퍼널을 만든다.
 """
 import hashlib
 import os
+import json
 import secrets
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 import psycopg
@@ -190,6 +197,56 @@ def _error(status_code: int, code: str, message: str) -> HTTPException:
     return HTTPException(status_code=status_code, detail={"code": code, "message": message})
 
 
+# --- 이벤트 (4단계) -----------------------------------------------------------
+
+# 서버가 남기는 이벤트: 성공한 쓰기만. 화면은 이 이름으로 보낼 수 없다 (퍼널 위조 방지).
+SERVER_EVENTS = {
+    "guest_created", "post_joined", "user_blocked", "user_unblocked",
+    "deposit_held", "meeting_confirmed", "meal_completed", "rating_submitted",
+}
+# 화면이 보낼 수 있는 이벤트와, 각 이벤트가 가질 수 있는 속성 키
+CLIENT_EVENTS: dict[str, set[str]] = {
+    "app_opened": set(),
+    "tab_viewed": {"tab"},
+    "post_viewed": {"from"},
+    "filter_changed": {"filter"},
+    "join_failed": {"code"},
+}
+MAX_CLIENT_BATCH = 20
+
+_visitor: ContextVar[str | None] = ContextVar("visitor_id", default=None)
+
+
+def _parse_uuid(value: str | None) -> str | None:
+    try:
+        return str(UUID(value)) if value else None
+    except ValueError:
+        return None
+
+
+def log_event(conn: psycopg.Connection, name: str, user_id: str | None = None,
+              post_id: int | None = None, props: dict | None = None) -> None:
+    """현재 트랜잭션 안에 server 이벤트를 남긴다. 호출한 쪽이 커밋하면 함께 저장되고,
+    동작이 실패해 롤백되면 이벤트도 남지 않는다."""
+    assert name in SERVER_EVENTS, name
+    conn.execute(
+        """INSERT INTO events (source, name, visitor_id, user_id, post_id, props)
+           VALUES ('server', %s, %s, %s, %s, %s)""",
+        [name, _visitor.get(), user_id, post_id, json.dumps(props or {}, ensure_ascii=False)],
+    )
+
+
+class ClientEvent(BaseModel):
+    name: str
+    post_id: int | None = None
+    props: dict[str, str | int | bool] = Field(default_factory=dict)
+
+
+class ClientEventsIn(BaseModel):
+    visitor_id: UUID
+    events: list[ClientEvent] = Field(min_length=1, max_length=MAX_CLIENT_BATCH)
+
+
 # --- DB 연결 -----------------------------------------------------------------
 
 def _configure(conn: psycopg.Connection) -> None:
@@ -218,7 +275,16 @@ def create_app(database_url: str | None = None) -> FastAPI:
         finally:
             pool.close()
 
-    app = FastAPI(title="밥친구 API", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="밥친구 API", version="0.4.0", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def remember_visitor(request: Request, call_next):
+        # 쓰기 엔드포인트가 남기는 이벤트에 방문자 id를 붙이기 위해 요청 범위에 저장한다
+        token = _visitor.set(_parse_uuid(request.headers.get("x-visitor-id")))
+        try:
+            return await call_next(request)
+        finally:
+            _visitor.reset(token)
 
     def get_conn(request: Request):
         # 주의: yield 의존성의 정리 코드(여기서는 커밋)는 응답을 보낸 '뒤에' 실행될 수 있다.
@@ -340,6 +406,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
         ).fetchone()
         conn.execute("INSERT INTO sessions (token_hash, user_id) VALUES (%s, %s)",
                      [_hash_token(token), user["id"]])
+        log_event(conn, "guest_created", user["id"])
         conn.commit()
         return {"user_id": user["id"], "nickname": user["nickname"], "token": token}
 
@@ -382,6 +449,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
             if e.diag.constraint_name == "participants_capacity":
                 raise _error(409, "full", "정원이 다 찼습니다")
             raise
+        log_event(conn, "post_joined", me, post_id)
         conn.commit()
         row = conn.execute(POST_SELECT + " WHERE p.id = %s", [me, post_id]).fetchone()
         return _post(row)
@@ -423,6 +491,8 @@ def create_app(database_url: str | None = None) -> FastAPI:
             raise _error(404, "not_found", "사용자를 찾을 수 없습니다")
         if inserted is None:
             response.status_code = 200  # 이미 차단돼 있음 (같은 요청을 다시 보내도 결과가 같다)
+        else:
+            log_event(conn, "user_blocked", me)  # 누구를 차단했는지는 남기지 않는다
         # 차단하면 '다시 만날 친구' 목록에서도 뺀다
         conn.execute("DELETE FROM saved_friends WHERE user_id = %s AND friend_id = %s", [me, target])
         conn.commit()
@@ -439,7 +509,10 @@ def create_app(database_url: str | None = None) -> FastAPI:
                      authorization: str | None = Header(None)):
         """차단 해제. 차단하지 않은 상대여도 204 (같은 요청을 다시 보내도 결과가 같다)."""
         me = require_user(conn, authorization)
-        conn.execute("DELETE FROM blocks WHERE user_id = %s AND blocked_id = %s", [me, str(user_id)])
+        deleted = conn.execute("DELETE FROM blocks WHERE user_id = %s AND blocked_id = %s",
+                               [me, str(user_id)]).rowcount
+        if deleted:
+            log_event(conn, "user_unblocked", me)
         conn.commit()
         return Response(status_code=204)
 
@@ -554,6 +627,8 @@ def create_app(database_url: str | None = None) -> FastAPI:
         ).fetchone()
         if inserted is None:
             response.status_code = 200  # 이미 예치함 (같은 요청을 다시 보내도 결과가 같다)
+        else:
+            log_event(conn, "deposit_held", me, post_id, {"amount": appt["deposit_amount"]})
         summary = _deposit_summary(conn, post_id, me)
         conn.commit()
         return summary
@@ -590,6 +665,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
         conn.execute("UPDATE appointments SET status = 'confirmed', confirmed_at = now() WHERE post_id = %s",
                      [post_id])
         conn.execute("UPDATE posts SET status = 'closed' WHERE id = %s", [post_id])
+        log_event(conn, "meeting_confirmed", me, post_id, {"joined": post["joined"]})
         summary = _deposit_summary(conn, post_id, me)
         conn.commit()
         return summary
@@ -623,6 +699,8 @@ def create_app(database_url: str | None = None) -> FastAPI:
             "UPDATE deposits SET status = 'returned', returned_at = now() WHERE post_id = %s AND status = 'held'",
             [post_id],
         )
+        if appt["status"] == "confirmed":  # 처음 완료할 때만 (다시 눌러도 한 번)
+            log_event(conn, "meal_completed", me, post_id)
         conn.commit()
         return {"post_id": post_id, "status": row["status"], "completed_at": row["completed_at"]}
 
@@ -669,9 +747,37 @@ def create_app(database_url: str | None = None) -> FastAPI:
             ).fetchone()["bapkg"]
         else:
             bapkg = conn.execute("SELECT bapkg FROM users WHERE id = %s", [ratee]).fetchone()["bapkg"]
+        log_event(conn, "rating_submitted", me, post_id, {"score": body.score, "status": status})
         conn.commit()
         return {"post_id": post_id, "ratee_id": ratee, "score": body.score, "delta": delta,
                 "status": status, "ratee_bapkg": bapkg}
+
+    # --- 화면 이벤트 (4단계) ----------------------------------------------------
+
+    @app.post("/api/events", status_code=202, responses={401: {}, 422: {}})
+    def collect_events(body: ClientEventsIn, conn: psycopg.Connection = Depends(get_conn),
+                       authorization: str | None = Header(None)):
+        """화면 이벤트를 한 번에 최대 20개 받는다. 정해진 이름과 속성 키만 받고, 나머지는 422.
+        게스트 토큰이 있으면 user_id도 붙인다 (없어도 기록한다: 계정을 만들기 전 방문도 퍼널의 일부다)."""
+        rows: list[list[Any]] = []
+        for e in body.events:
+            if e.name not in CLIENT_EVENTS:
+                raise _error(422, "unknown_event", f"받을 수 없는 이벤트 이름입니다: {e.name}")
+            extra = set(e.props) - CLIENT_EVENTS[e.name]
+            if extra:
+                raise _error(422, "unknown_prop", f"{e.name}에 받을 수 없는 속성입니다: {sorted(extra)}")
+            props = {k: (v[:40] if isinstance(v, str) else v) for k, v in e.props.items()}
+            rows.append([e.name, str(body.visitor_id), e.post_id, json.dumps(props, ensure_ascii=False)])
+        me = _optional_user(conn, authorization)
+        with conn.cursor() as cur:
+            cur.executemany(
+                """INSERT INTO events (source, name, visitor_id, user_id, post_id, props)
+                   SELECT 'client', %s, %s, %s, p.id, %s
+                   FROM (SELECT %s::bigint AS id) q LEFT JOIN posts p ON p.id = q.id""",
+                [[name, visitor, me, props, post_id] for name, visitor, post_id, props in rows],
+            )
+        conn.commit()
+        return {"accepted": len(rows)}
 
     # 프론트엔드는 API와 같은 출처에서 제공한다 (CORS 설정 불필요).
     # API 라우트를 먼저 등록해야 /api/* 가 정적 파일에 가려지지 않는다.

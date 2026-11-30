@@ -9,7 +9,7 @@ v4.4까지는 HTML 한 파일과 브라우저 localStorage로 동작하는 프�
 - [x] **1단계: DB 스키마와 시드 데이터**
 - [x] **2단계: 읽기 API (`GET /api/posts`, `GET /api/restaurants`)와 프론트엔드 연동**
 - [x] **3단계: 쓰기 API (참여, 차단, 예약금·확정, 식사 완료, 평가)**
-- [ ] 4단계: 이벤트 로깅
+- [x] **4단계: 이벤트 로깅과 퍼널 쿼리**
 - [ ] 5단계: 맛집 수집 파이프라인 자동화
 - [ ] 6단계: 사용자 테스트와 퍼널 분석
 
@@ -19,8 +19,10 @@ v4.4까지는 HTML 한 파일과 브라우저 localStorage로 동작하는 프�
 api/main.py                    읽기 API (FastAPI). 프론트엔드도 같은 서버에서 제공
 frontend/index.html            앱 화면. 모집글·맛집을 API에서 받는다
 frontend/adapter.js            API 응답 -> 화면용 객체 변환 (순수 함수, Node로 테스트)
+frontend/tracker.js            화면 이벤트를 모아서 보내는 모듈 (4단계, Node로 테스트)
 db/schema.sql                  테이블 정의 (13개 테이블 + 조회용 뷰)
 db/check.sql                   적재 후 확인 쿼리
+db/funnel.sql                  최근 30일 퍼널: 단계별 도달 방문자 수 (4단계)
 scripts/extract_seed.py        프로토타입 HTML -> seed/*.csv 추출
 scripts/load_seed.py           seed/*.csv -> PostgreSQL 적재
 seed/posts.csv                 데모 모집글 80개
@@ -81,6 +83,7 @@ DB 접속 주소는 `DATABASE_URL` 환경 변수로 바꿀 수 있다 (`.env.exa
 | POST | `/api/posts/{id}/confirm` | 약속 확정. 참여자 **모두** 예치해야 하며, 확정하면 모집이 마감된다 (3단계) |
 | POST | `/api/posts/{id}/complete` | 식사 완료 확인. 확정된 약속만, 약속 시각 이후, 참여자만. 예약금 반환 (3단계) |
 | POST | `/api/posts/{id}/ratings` | `{"ratee_id": ..., "score": "good"\|"normal"\|"bad"}` 함께 먹은 사람 평가 (3단계) |
+| POST | `/api/events` | 화면 이벤트 기록. 정해진 이름·속성만, 한 번에 최대 20개. `202` (4단계) |
 
 참여 실패는 `409`와 함께 `{"detail": {"code": ..., "message": ...}}`로 이유를 알려준다.
 `code`는 `full`(정원 마감), `already_joined`, `closed`(모집 종료·취소), `past`(지난 약속)이다.
@@ -115,8 +118,8 @@ DB 접속 주소는 `DATABASE_URL` 환경 변수로 바꿀 수 있다 (`.env.exa
 ## 테스트
 
 ```powershell
-pytest                      # 110개: 읽기 API 26 + DB 제약·적재 7 + 게스트·참여 22 + 차단 14 + 예약금·확정 12 + 식사 완료·평가 24 + 커밋 순서 5. 실제 PostgreSQL 사용
-node --test "tests/frontend/*.test.mjs" # adapter.js 11개
+pytest                      # 127개: 읽기 API 26 + DB 제약·적재 7 + 게스트·참여 22 + 차단 14 + 예약금·확정 12 + 식사 완료·평가 24 + 커밋 순서 5 + 이벤트·퍼널 17. 실제 PostgreSQL 사용
+node --test "tests/frontend/*.test.mjs" # adapter.js 14개 + tracker.js 5개
 ```
 
 pytest는 docker compose의 DB 컨테이너에 별도 DB(`bapchingu_test`)를 만들어 쓰므로 개발용 DB는 건드리지 않는다.
@@ -263,6 +266,45 @@ TestClient는 요청 처리가 완전히 끝난 뒤 다음 요청을 보내서 �
 - 참여 취소는 아직 없다 (프로토타입에도 없던 기능).
 - 맛집 투표 수는 프로토타입의 숫자를 옮기지 않았으므로 0표부터 시작한다.
 - 학교 인증은 프로토타입과 같은 화면 시연용이다.
+
+## 4단계: 이벤트 로깅
+
+6단계 퍼널 분석의 재료를 모은다. 기록은 `events` 테이블 하나에 두 종류로 남는다.
+
+| 종류 | 이벤트 | 누가 남기나 |
+| --- | --- | --- |
+| server | `guest_created`, `post_joined`, `deposit_held`, `meeting_confirmed`, `meal_completed`, `rating_submitted`, `user_blocked`, `user_unblocked` | API가 쓰기에 **성공했을 때** 같은 트랜잭션 안에서 |
+| client | `app_opened`, `tab_viewed`, `post_viewed`, `filter_changed`, `join_failed` | 화면이 `POST /api/events`로 |
+
+**설계 결정**
+- **성공한 동작은 서버가 기록한다.** 화면이 "참여했음"을 보내는 방식이면 네트워크 실패로 빠지거나 가짜로 보낼 수 있다.
+  서버 이벤트는 동작과 같은 트랜잭션이라, 동작이 실패해 롤백되면 이벤트도 남지 않는다. 화면은 서버 이벤트 이름을 보낼 수 없다(`422`).
+- **같은 요청을 다시 보내도 한 번만.** 이미 예치·차단했거나 이미 완료한 약속을 다시 눌러 상태가 바뀌지 않으면 기록하지 않는다.
+- **화면 이벤트는 허용 목록으로만.** 이름과 속성 키가 정해져 있고, 문자열은 40자로 자른다. 묶음 중 하나라도 틀리면 전부 거부한다.
+- **방문자 단위로 잇는다.** 브라우저가 무작위 UUID(`bapchingu_visitor`)를 만들어 모든 요청에 `X-Visitor-Id`로 보낸다.
+  게스트 계정을 만들기 전의 앱 열기·상세 보기와, 만든 뒤의 참여·예치가 같은 방문자로 이어진다.
+- **개인정보를 남기지 않는다.** 이름·이메일·IP는 기록하지 않고, 차단 이벤트에는 누구를 차단했는지 남기지 않는다.
+  브라우저의 Do Not Track이 켜져 있으면 화면 이벤트를 보내지 않는다.
+- **앱 동작을 방해하지 않는다.** 화면 이벤트는 2초 동안 모았다가 한 번에 보내고, 보내기에 실패하면 버린다. 페이지를 떠날 때 남은 것을 보낸다.
+
+**퍼널 확인**
+
+```powershell
+docker compose exec -T db psql -U bap -d bapchingu -f /db/funnel.sql
+```
+
+앱 열기 → 상세 보기 → 참여 → 예치 → 확정 → 식사 완료 → 평가 단계별로, 최근 30일 동안 도달한 방문자 수와 비율을 보여준다.
+앞 단계를 거쳤는지는 따지지 않는다. 확정·식사 완료는 참여자 중 한 명만 누르므로 '내가 참여한 약속이 확정·완료됐는가'로 센다.
+`tests/test_events.py`가 시나리오(방문자 4명)를 넣고 이 쿼리 결과를 확인한다.
+
+브라우저에서 확인한 실제 기록 (방문자 1명): `app_opened` → `tab_viewed {tab: find}` → `post_viewed {from: find}` →
+`guest_created` → `post_joined`, 모두 같은 `visitor_id`로 이어졌다.
+
+**하지 않은 것**
+- `/api/events` 요청 횟수 제한. 지금은 누구나 많이 보낼 수 있다 (데이터가 부풀 수 있음).
+- 오래된 이벤트 삭제(보관 기간)와, 본인 기록 삭제 요청 기능.
+- 체류 시간·스크롤 같은 세부 행동. 퍼널에 필요한 단계만 기록한다.
+- 이벤트 대시보드. 분석은 6단계에서 한다.
 
 ## 사용자 테스트 (프로토타입 v3.3~3.4)
 
