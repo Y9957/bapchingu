@@ -4,3 +4,5 @@ __pycache__/
 .env
 .pytest_cache/
 node_modules/
+# 맛집 검토 CSV (5단계): 작업 파일이라 커밋하지 않는다
+review*.csv

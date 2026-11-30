@@ -1,0 +1,62 @@
+name: collect-restaurants
+
+# 매주 월요일 09:00 KST(00:00 UTC)와 수동 실행.
+# 운영 DB가 없는 포트폴리오 저장소라서, 매번 빈 DB에 시드를 넣고 수집한 뒤
+# '시드에 없는 새 후보' 검토 CSV와 실행 요약을 아티팩트로 남긴다. 저장소에는 아무것도 커밋하지 않는다.
+on:
+  schedule:
+    - cron: "0 0 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: bap
+          POSTGRES_PASSWORD: bap
+          POSTGRES_DB: bapchingu
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U bap" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://bap:bap@localhost:5432/bapchingu
+      KAKAO_REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
+    steps:
+      - name: 키가 없으면 건너뛰기
+        id: key
+        run: |
+          if [ -z "$KAKAO_REST_API_KEY" ]; then
+            echo "::notice::KAKAO_REST_API_KEY 저장소 시크릿이 없어 수집을 건너뜁니다"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.key.outputs.skip != 'true'
+      - uses: actions/setup-python@v5
+        if: steps.key.outputs.skip != 'true'
+        with:
+          python-version: "3.12"
+      - if: steps.key.outputs.skip != 'true'
+        run: |
+          pip install -r requirements.txt
+          sudo apt-get install -y -qq postgresql-client
+          psql "$DATABASE_URL" -q -f db/schema.sql
+          python scripts/load_seed.py
+      - name: 수집
+        if: steps.key.outputs.skip != 'true'
+        run: |
+          mkdir -p out
+          python -m pipeline collect | tee out/summary.txt
+          python -m pipeline review export out/review.csv
+          cat out/summary.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: steps.key.outputs.skip != 'true'
+        with:
+          name: restaurant-candidates
+          path: out/
+          retention-days: 30

@@ -2,7 +2,7 @@
 -- 외래키가 가리키는 테이블이 먼저 만들어지도록 순서를 맞췄다.
 -- 다시 실행해도 되도록 맨 위에서 전부 지운다. (개발용)
 
-DROP TABLE IF EXISTS events, feedback, restaurant_votes, saved_friends, reports, blocks,
+DROP TABLE IF EXISTS collection_runs, events, feedback, restaurant_votes, saved_friends, reports, blocks,
   ratings, messages, deposits, appointments, participants, posts, free_slots, restaurants, sessions, users CASCADE;
 DROP FUNCTION IF EXISTS enforce_capacity() CASCADE;
 
@@ -52,9 +52,17 @@ CREATE TABLE restaurants (
   -- 가격이 1인 한 끼 기준인가. '삼겹살 100g', '2인 세트' 가격은 false라서 예산 필터에서 빠진다.
   price_per_person BOOLEAN NOT NULL DEFAULT false,
   source_url      TEXT,
+  -- suggested: 수집 파이프라인이 찾았지만 사람이 아직 검토하지 않음 (앱에 보이지 않는다)
+  -- rejected: 검토에서 뺀 곳. 다음 수집에서 다시 후보로 올라오지 않는다
   status          TEXT NOT NULL DEFAULT 'active'
-                  CHECK (status IN ('active', 'suggested', 'closed')),
+                  CHECK (status IN ('active', 'suggested', 'rejected', 'closed')),
   collected_at    TIMESTAMPTZ,
+  -- 5단계: 카카오 로컬 API로 수집·연결한 정보
+  kakao_place_id  TEXT UNIQUE,
+  address         TEXT,
+  lng             DOUBLE PRECISION,
+  lat             DOUBLE PRECISION,
+  last_seen_at    TIMESTAMPTZ,               -- 마지막 수집에서 카카오 검색 결과에 있었던 시각
   UNIQUE (name, area)
 );
 
@@ -230,3 +238,21 @@ CREATE VIEW post_summary AS
 SELECT p.*,
        (SELECT count(*) FROM participants pa WHERE pa.post_id = p.id) AS joined
 FROM posts p;
+
+-- 5단계: 맛집 수집 실행 기록 -------------------------------------------------
+-- 실패한 실행도 남긴다 (맛집 변경은 롤백되고 이 행만 커밋된다).
+CREATE TABLE collection_runs (
+  id           BIGSERIAL PRIMARY KEY,
+  source       TEXT NOT NULL DEFAULT 'kakao_local',
+  started_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  finished_at  TIMESTAMPTZ,
+  status       TEXT NOT NULL CHECK (status IN ('succeeded', 'failed')),
+  requests     INTEGER NOT NULL DEFAULT 0,   -- 카카오 API 호출 수
+  fetched      INTEGER NOT NULL DEFAULT 0,   -- 받은 장소 수 (중복 제거 후)
+  inserted     INTEGER NOT NULL DEFAULT 0,   -- 새 후보 (suggested)
+  linked       INTEGER NOT NULL DEFAULT 0,   -- 기존 맛집과 이름으로 연결
+  refreshed    INTEGER NOT NULL DEFAULT 0,   -- 이미 연결된 곳 갱신
+  skipped      JSONB NOT NULL DEFAULT '{}',  -- 이유별 건너뛴 수 (술집, 분류 밖 등)
+  missing      INTEGER NOT NULL DEFAULT 0,   -- 연결된 활성 맛집 중 이번 검색에 없던 곳
+  error        TEXT
+);
