@@ -3,6 +3,8 @@
 > 공강 시간이 맞는 학생끼리 식사 약속을 잡는 서비스. HTML 한 파일짜리 프로토타입을 **PostgreSQL + FastAPI 백엔드로 옮기면서,
 > 동시 신청·실제 맛집 데이터·이용자 제보를 어디까지 믿을 수 있는지까지 설계한** 개인 프로젝트
 
+**써 보기:** <https://bapchingu.onrender.com> (Render + Neon 무료 서버라 처음 열 때 1분쯤 걸릴 수 있습니다. 모집글과 사람은 데모 데이터입니다)
+
 | 모집글 (공강 일치) | 약속: 예약금 → 확정 | 맛집 | 가격 제보 |
 |---|---|---|---|
 | ![모집글](docs/images/find.jpg) | ![약속](docs/images/meeting.jpg) | ![맛집](docs/images/restaurants.jpg) | ![가격 제보](docs/images/price-report.jpg) |
@@ -16,7 +18,7 @@
 실행: `docker compose up -d` → `python scripts/load_seed.py` → `uvicorn api.main:app` (자세한 방법은 [실행 방법](#실행-방법)) ·
 테스트 247개(실제 PostgreSQL) + 화면 19개, GitHub Actions에서 매 커밋 실행 · 핵심 규칙은 일부러 망가뜨려 테스트가 잡는지 확인했습니다.
 
-**하지 않은 것:** 실제 사용자 대상 테스트(퍼널 분석 도구는 시뮬레이션으로만 검증), 배포, 채팅, 실제 결제·학교 인증(학교는 본인이 고르기만 한다).
+**하지 않은 것:** 실제 사용자 대상 테스트(퍼널 분석 도구는 시뮬레이션으로만 검증), 채팅, 실제 결제·학교 인증(학교는 본인이 고르기만 한다).
 화면 프로토타입은 GPT에 프롬프트를 넣어 만들었고, 백엔드는 Claude Code와 함께 만들었습니다. 기획, 사용자 설문(응답 13건), 검수와 결정은 혼자 했습니다.
 
 ## 진행 단계
@@ -502,7 +504,7 @@ python -m pipeline review price-apply prices.csv     # action: accept(확인한 
 
 ## 배포 준비
 
-무료 서버(Render)와 무료 PostgreSQL(Neon)에 올릴 준비다. 설정은 `render.yaml`에 있고 DB 주소 같은 비밀 값은 저장소에 두지 않는다.
+무료 서버(Render)와 무료 PostgreSQL(Neon)에 2026-12-04 배포했다. 설정은 `render.yaml`에 있고 DB 주소 같은 비밀 값은 저장소에 두지 않는다.
 
 - **요청 제한** (`RATE_LIMIT=1`일 때만): 게스트 만들기는 주소별 1시간 30번·전체 300번, 그 밖의 쓰기는 주소별 1분 60번·전체 600번,
   이벤트는 주소별 1분 120번·전체 1200번. 본문은 32KB까지. 배포 뒤 `X-Forwarded-For`를 꾸미면 주소별 제한을 피할 수 있는 것을 실제 사이트에서 확인해, 앞단이 붙이는 `CF-Connecting-IP`를 쓰도록 바꿨다. 전체 제한도 함께 둔다.
@@ -514,6 +516,7 @@ python -m pipeline review price-apply prices.csv     # action: accept(확인한 
 
 **확인한 것:** `tests/test_deploy.py` 21개. 규칙 16개를 일부러 망가뜨려 테스트가 모두 실패하는 것을 확인했다.
 새 가상환경과 빈 DB에서 `render.yaml`의 시작 명령 순서대로 켜고, 다시 켜도 데이터가 남는 것과 일반 사용이 막히지 않는 것을 로컬에서 확인했다.
+배포한 사이트에서 글 올리기 → 다른 사람에게 보임 → 참여 → 예치 → 취소, 본문·횟수 제한, 꾸민 주소 거절까지 확인했다.
 
 **하지 않은 것:** 백업, 장애 알림, 테이블 변경 자동화.
 
@@ -569,7 +572,6 @@ $env:DATABASE_URL = "postgresql://bap:bap@localhost:5432/bapchingu_sim"; python 
 
 **하지 않은 것**
 - 실제 사용자 테스트와 그 결과 분석. 테스트를 하게 되면 앱을 실제 DB에 연결해 쓰게 한 뒤 `python -m analysis.report`로 리포트를 만든다.
-- 테스터가 휴대폰으로 접속할 방법(같은 와이파이 또는 배포)은 정하지 않았다.
 - 버전별·기간별 비교와 대시보드.
 
 ## 사용자 테스트 (프로토타입 v3.3~3.4)
