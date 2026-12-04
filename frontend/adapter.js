@@ -62,12 +62,11 @@
   }
 
   function deptLabel(host) {
-    const dept = host.department || '학과 비공개';
-    return host.grade ? `${dept} · ${host.grade}학년` : dept;
+    return [host.school, host.department || '학과 비공개', host.grade ? `${host.grade}학년` : null].filter(Boolean).join(' · ');
   }
 
-  /** API 모집글 -> 화면용 모집글 */
-  function toAppPost(p, now) {
+  /** API 모집글 -> 화면용 모집글. myId가 올린 사람과 같으면 내 글(mine)이다. */
+  function toAppPost(p, now, myId) {
     const m = kstParts(p.meet_at);
     return {
       id: p.id,
@@ -88,7 +87,8 @@
       status: p.status,
       joinedByMe: !!p.joined_by_me,
       hostId: p.host.id, // 차단은 이 id로 한다
-      mine: false,
+      school: p.host.school || null,
+      mine: !!myId && p.host.id === myId,
     };
   }
 
@@ -111,22 +111,10 @@
     };
   }
 
-  /**
-   * API 모집글과 이 기기에서 만든 모집글(mine)을 합친다.
-   * 참여 인원은 서버 값 그대로 쓴다 (3단계부터 참여가 서버에 저장된다).
-   */
-  function mergePosts(apiPosts, localPosts, now) {
-    const mine = (localPosts || []).filter((p) => p.mine).map((p) => ({
-      ...p,
-      date: p.meetAt ? dayLabel(p.meetAt, now) : p.date,
-    }));
-    return [...mine, ...apiPosts.map((raw) => toAppPost(raw, now))];
-  }
-
   /** GET /api/me/meals 항목 -> 화면용 내 약속 (모집글 모양 + 예약금·확정·식사 완료 상태 + 함께 먹은 사람) */
-  function toAppMeal(m, now) {
+  function toAppMeal(m, now, myId) {
     return {
-      ...toAppPost(m.post, now),
+      ...toAppPost(m.post, now, myId),
       past: m.is_past !== false,
       meal: {
         status: m.appointment_status || null, // null / pending_deposit / confirmed / completed
@@ -157,5 +145,5 @@
     return apiPosts.filter((p) => p.joined_by_me).map((p) => p.id);
   }
 
-  return { kstParts, dayLabel, slotOf, meetAtFromForm, toAppPost, toAppRestaurant, mergePosts, matchesFrom, toAppMeal, isOpen };
+  return { kstParts, dayLabel, slotOf, meetAtFromForm, toAppPost, toAppRestaurant, matchesFrom, toAppMeal, isOpen };
 });

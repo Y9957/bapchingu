@@ -106,18 +106,14 @@ test('meetAtFromForm: 오늘/내일 + 시각 -> KST ISO', () => {
   assert.equal(A.meetAtFromForm('내일', '12:00', lastDay), '2027-01-01T12:00:00+09:00');
 });
 
-test('mergePosts: 내가 만든 글을 앞에 두고, 인원은 서버 값을 그대로 쓴다', () => {
-  const mine = { id: -1, mine: true, date: '오늘', meetAt: '2026-12-01T12:00:00+09:00', joined: 1, max: 2 };
-  const stale = { id: 999, mine: false }; // 예전에 받은 서버 글은 버린다
-  const posts = A.mergePosts(
-    [apiPost({ id: 7, joined: 3, capacity: 4, joined_by_me: true }), apiPost({ id: 8, joined: 4, capacity: 4 })],
-    [mine, stale], NOW,
-  );
-  assert.deepEqual(posts.map((p) => p.id), [-1, 7, 8]);
-  assert.equal(posts[0].date, '내일'); // 저장된 '오늘'이 아니라 meetAt 기준으로 다시 계산
-  assert.equal(posts[1].joined, 3);    // 화면에서 임의로 +1 하지 않는다
-  assert.equal(posts[1].joinedByMe, true);
-  assert.equal(posts[2].joinedByMe, false);
+test('toAppPost: 내가 올린 글이면 mine, 학교는 학과 앞에 보인다', () => {
+  const raw = apiPost();
+  raw.host = { ...raw.host, school: '부경대' };
+  assert.equal(A.toAppPost(raw, NOW, 'u1').mine, true);
+  assert.equal(A.toAppPost(raw, NOW, 'u2').mine, false);
+  assert.equal(A.toAppPost(raw, NOW).mine, false);
+  assert.equal(A.toAppPost(raw, NOW).school, '부경대');
+  assert.equal(A.toAppPost(raw, NOW).dept, '부경대 · 사회복지학과 · 3학년');
 });
 
 test('matchesFrom: 서버가 joined_by_me로 알려준 글만 내 매칭', () => {

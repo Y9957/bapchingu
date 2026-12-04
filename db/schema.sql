@@ -2,7 +2,7 @@
 -- 외래키가 가리키는 테이블이 먼저 만들어지도록 순서를 맞췄다.
 -- 다시 실행해도 되도록 맨 위에서 전부 지운다. (개발용)
 
-DROP TABLE IF EXISTS restaurant_reports, collection_runs, events, feedback, restaurant_votes, saved_friends, reports, blocks,
+DROP TABLE IF EXISTS demo_state, restaurant_reports, collection_runs, events, feedback, restaurant_votes, saved_friends, reports, blocks,
   ratings, messages, deposits, appointments, participants, posts, free_slots, restaurants, sessions, users CASCADE;
 DROP FUNCTION IF EXISTS enforce_capacity() CASCADE;
 
@@ -15,6 +15,8 @@ CREATE TABLE users (
   id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   email        TEXT UNIQUE,                 -- 학교 이메일 (데모 사용자는 NULL)
   nickname     TEXT NOT NULL,
+  -- 본인이 고른 학교. 인증이 아니다 (NULL: 고르지 않음)
+  school       TEXT CHECK (school IN ('경성대', '부경대')),
   emoji        TEXT,
   department   TEXT,
   grade        SMALLINT CHECK (grade BETWEEN 1 AND 6),
@@ -234,6 +236,12 @@ CREATE TABLE feedback (
   good         TEXT,
   bad          TEXT,
   created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 데모 모집글을 마지막으로 채운 날짜 (KST). 하루에 한 번만 갱신하기 위해 한 줄만 둔다.
+CREATE TABLE demo_state (
+  id            BOOLEAN PRIMARY KEY DEFAULT true CHECK (id),
+  refreshed_on  DATE NOT NULL
 );
 
 -- 6. 이벤트 로그 (4단계) -------------------------------------------------

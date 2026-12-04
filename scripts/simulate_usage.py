@@ -10,7 +10,7 @@
       리포트가 숫자를 맞게 세는지 확인하는 데만 쓴다.
     - 이름이 _sim으로 끝나는 DB에서만 돈다. 개발 DB(bapchingu)나 테스트 DB에 섞이지 않게 하기 위해서다.
     - 식사 완료는 약속 시각이 지나야 가능하다. 시뮬레이션에서는 확정된 약속의 시각을 DB에서 직접 2시간 전으로
-      옮긴다 (시간 여행). 이것만 API를 거치지 않는 부분이다.
+      옮긴다 (시간 여행). 평가하려면 인증도 필요해서 가상 사용자를 DB에서 인증 처리한다. 이 둘만 API를 거치지 않는다.
 """
 from __future__ import annotations
 
@@ -183,6 +183,8 @@ def simulate(url: str, visitors: int, seed: int) -> Counter:
         if confirmed:
             with psycopg.connect(url) as c:
                 c.execute("UPDATE posts SET meet_at = now() - interval '2 hours' WHERE id = ANY(%s)", [confirmed])
+                # 평가는 인증한 사람만 할 수 있는데 인증 API가 아직 없어, 시뮬레이션 사용자를 DB에서 인증 처리한다
+                c.execute("UPDATE users SET verified_at = now() WHERE NOT is_demo")
 
         for pid in confirmed:
             members = joined[pid]

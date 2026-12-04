@@ -35,7 +35,7 @@ def test_me(client):
     assert client.get("/api/me").status_code == 401
     g = guest(client, "나야")
     me = client.get("/api/me", headers=auth(g)).json()
-    assert me == {"user_id": g["user_id"], "nickname": "나야", "department": "경영학과", "bapkg": 50}
+    assert me == {"user_id": g["user_id"], "nickname": "나야", "school": None, "verified": False, "department": "경영학과", "bapkg": 50}
 
 
 def test_my_meals_lists_past_meals_with_other_members(client, meal):
@@ -55,6 +55,40 @@ def test_my_meals_includes_upcoming_but_not_others(client, make_post):
     meals = {m["post"]["id"]: m for m in client.get("/api/me/meals", headers=auth(g)).json()}
     assert meals[future]["is_past"] is False   # 앞으로의 약속도 예치·확정 상태를 위해 함께 준다
     assert not_mine not in meals
+
+
+# --- 인증한 사람만 평가 ------------------------------------------------------------------
+
+@pytest.mark.parametrize("score", ["good", "normal", "bad"])
+def test_unverified_cannot_rate(client, meal, conn, score):
+    """인증하지 않으면 어떤 평가도 저장되지 않고, 상대 점수와 이벤트도 그대로다."""
+    complete(client, meal["pid"], meal["a"])
+    conn.execute("UPDATE users SET verified_at = NULL WHERE id = %s", [meal["a"]["user_id"]])
+    conn.commit()
+    before = bapkg(conn, meal["b"]["user_id"])
+    r = rate(client, meal["pid"], meal["a"], meal["b"]["user_id"], score)
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "verify_required"
+    assert bapkg(conn, meal["b"]["user_id"]) == before
+    q = "SELECT (SELECT count(*) FROM ratings WHERE post_id = %s), (SELECT count(*) FROM events WHERE post_id = %s AND name = 'rating_submitted')"
+    assert conn.execute(q, [meal["pid"], meal["pid"]]).fetchone() == (0, 0)
+
+
+def test_choosing_a_school_is_not_verification(client, meal, conn):
+    complete(client, meal["pid"], meal["a"])
+    conn.execute("UPDATE users SET verified_at = NULL WHERE id = %s", [meal["a"]["user_id"]])
+    conn.commit()
+    r = client.put("/api/me", json={"nickname": "가", "school": "경성대", "verified": True, "verified_at": "2026-01-01"},
+                   headers=auth(meal["a"]))
+    assert r.json()["verified"] is False
+    assert rate(client, meal["pid"], meal["a"], meal["b"]["user_id"], "good").status_code == 403
+
+
+def test_verified_can_rate_unverified(client, meal, conn):
+    complete(client, meal["pid"], meal["a"])
+    conn.execute("UPDATE users SET verified_at = NULL WHERE id = %s", [meal["b"]["user_id"]])
+    conn.commit()
+    assert client.get("/api/me", headers=auth(meal["a"])).json()["verified"] is True
+    assert rate(client, meal["pid"], meal["a"], meal["b"]["user_id"], "good").status_code == 201
 
 
 # --- 식사 완료 -----------------------------------------------------------------------

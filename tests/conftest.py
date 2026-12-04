@@ -140,5 +140,8 @@ def confirm_in_db(conn):
         conn.execute("""INSERT INTO deposits (post_id, user_id, amount)
                         SELECT post_id, user_id, 3000 FROM participants WHERE post_id = %s""", [pid])
         conn.execute("UPDATE posts SET status = 'closed' WHERE id = %s", [pid])
+        # 평가는 인증한 사람만 할 수 있다. 인증 API가 아직 없어 DB에 직접 넣는다.
+        conn.execute("UPDATE users SET verified_at = now() WHERE id IN (SELECT user_id FROM participants WHERE post_id = %s)",
+                     [pid])
         conn.commit()
     return _confirm

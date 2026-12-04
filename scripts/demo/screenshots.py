@@ -8,6 +8,7 @@
 끝나면 python scripts/load_seed.py 등으로 데이터를 정리한다.
 """
 import io
+import os
 from pathlib import Path
 
 from PIL import Image
@@ -15,7 +16,7 @@ from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "docs" / "images"
-BASE = "http://localhost:8000"
+BASE = os.environ.get("BASE_URL", "http://localhost:8000")
 
 
 def save(page, name: str) -> None:
@@ -38,8 +39,10 @@ def main() -> None:
         page.on("dialog", lambda d: d.accept())
         page.goto(BASE)
         page.wait_for_function("typeof api !== 'undefined' && api.status === 'ok'")
-        # 학교 인증은 프로토타입과 같은 화면 시연용이라 상태만 켠다
-        page.evaluate("data.schoolVerified = true; data.name = '새내기 복학생'; save(); navTo('find')")
+        page.fill("input[name=name]", "국밥좋아")
+        page.select_option("select[name=school]", "경성대")
+        page.click("text=시작하기")
+        page.evaluate("navTo('find')")
         wait(page)
         save(page, "find")
 

@@ -146,6 +146,8 @@ def test_full_flow_deposit_confirm_complete_rate(client, upcoming, conn):
     m = next(x for x in client.get("/api/me/meals", headers=auth(a)).json() if x["post"]["id"] == pid)
     assert (m["is_past"], m["appointment_status"], m["my_deposit"], m["deposits_held"]) == \
         (True, "completed", "returned", 0)
+    conn.execute("UPDATE users SET verified_at = now() WHERE id = %s", [a["user_id"]])
+    conn.commit()
     r = client.post(f"/api/posts/{pid}/ratings", json={"ratee_id": host["user_id"], "score": "good"},
                     headers=auth(a))
     assert r.status_code == 201 and r.json()["ratee_bapkg"] == 53

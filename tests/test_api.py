@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from conftest import BASE_DATE, KST, ROOT
+from load_seed import demo_title
 
 SEED_POSTS = list(csv.DictReader(open(ROOT / "seed" / "posts.csv", encoding="utf-8")))
 SEED_RESTAURANTS = list(csv.DictReader(open(ROOT / "seed" / "restaurants.csv", encoding="utf-8")))
@@ -36,7 +37,7 @@ def test_post_shape_and_no_private_fields(client):
     assert set(p) == {"id", "title", "description", "place", "restaurant", "meet_at", "capacity",
                       "joined", "match_type", "status", "topics", "host", "joined_by_me"}
     assert p["joined_by_me"] is False  # 토큰 없이 조회하면 항상 false
-    assert set(p["host"]) == {"id", "nickname", "emoji", "department", "grade", "bapkg"}
+    assert set(p["host"]) == {"id", "nickname", "school", "emoji", "department", "grade", "bapkg"}
     assert "email" not in p["host"]
 
 
@@ -49,7 +50,7 @@ def test_meet_at_is_kst_and_matches_seed(client):
 
     seed = SEED_POSTS[0]  # 1번 글: 지민, '오늘' 12:30
     assert (seed["who"], seed["date"], seed["time"]) == ("지민", "오늘", "12:30")
-    api = by_title[(seed["title"], seed["who"])]
+    api = by_title[(demo_title(seed["title"]), seed["who"])]
     meet_at = datetime.fromisoformat(api["meet_at"])
     assert meet_at.utcoffset() == timedelta(hours=9)
     assert meet_at.date() == BASE_DATE
@@ -66,7 +67,7 @@ def test_joined_never_exceeds_capacity_and_status_consistent(client):
 def test_joined_counts_match_seed(client):
     api = sorted((p["title"], p["host"]["nickname"], p["joined"], p["capacity"])
                  for p in client.get("/api/posts").json())
-    seed = sorted((s["title"], s["who"], int(s["joined"]), int(s["max"])) for s in SEED_POSTS)
+    seed = sorted((demo_title(s["title"]), s["who"], int(s["joined"]), int(s["max"])) for s in SEED_POSTS)
     assert api == seed
 
 

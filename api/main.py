@@ -30,7 +30,7 @@ import json
 import secrets
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
@@ -41,8 +41,9 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, field_validator
 
+from scripts.load_seed import KST, refresh_demo
 from pipeline.normalize import norm_name  # 맛집 이름 비교 규칙을 수집 파이프라인과 같게 쓴다
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -57,6 +58,7 @@ PostStatus = Literal["open", "full", "closed", "cancelled"]
 class Host(BaseModel):
     id: str
     nickname: str
+    school: str | None             # 본인이 고른 값 (인증 아님)
     emoji: str | None
     department: str | None
     grade: int | None
@@ -148,9 +150,45 @@ class PriceReportOut(BaseModel):
     reporters: int                   # 이 맛집에 검토 대기 중인 가격 제보를 한 사람 수 (나 포함)
 
 
-class GuestIn(BaseModel):
+School = Literal["경성대", "부경대"]
+MAX_OPEN_POSTS = 3               # 한 사람이 동시에 열어 둘 수 있는 모집글
+MAX_FEEDBACK_PER_DAY = 3
+
+
+class _Text(BaseModel):
+    """앞뒤 공백을 뗀 뒤 길이를 검사한다 (공백만 있는 값은 빈 값으로 본다)."""
+    model_config = {"str_strip_whitespace": True}
+
+
+class GuestIn(_Text):
     nickname: str = Field(min_length=1, max_length=20)
     department: str | None = Field(None, max_length=40)
+    school: School | None = None
+
+
+class PostIn(_Text):
+    title: str = Field(min_length=2, max_length=60)
+    place: str = Field(min_length=1, max_length=45)
+    meet_at: AwareDatetime
+    capacity: int = Field(ge=2, le=4)
+    description: str | None = Field(None, max_length=240)
+
+    @field_validator("meet_at")
+    @classmethod
+    def _soon(cls, v: datetime) -> datetime:
+        now = datetime.now(timezone.utc)
+        if v <= now:
+            raise ValueError("지난 시각입니다")
+        if v > now + timedelta(days=14):
+            raise ValueError("14일 안의 약속만 올릴 수 있습니다")
+        return v
+
+
+class FeedbackIn(_Text):
+    ease: int = Field(ge=1, le=5)
+    intent: Literal["yes", "maybe", "no"]
+    good: str | None = Field(None, max_length=500)
+    bad: str | None = Field(None, max_length=500)
 
 
 class GuestOut(BaseModel):
@@ -181,6 +219,8 @@ DELTA_SCORE = {v: k for k, v in SCORE_DELTA.items()}
 class Me(BaseModel):
     user_id: str
     nickname: str
+    school: str | None
+    verified: bool                 # 학교 인증을 했는가 (평가할 수 있는가). school은 본인이 고른 값이라 따로다
     department: str | None
     bapkg: int
 
@@ -254,7 +294,7 @@ def _error(status_code: int, code: str, message: str) -> HTTPException:
 SERVER_EVENTS = {
     "guest_created", "post_joined", "user_blocked", "user_unblocked",
     "deposit_held", "meeting_confirmed", "meal_completed", "rating_submitted",
-    "restaurant_suggested", "price_reported",
+    "restaurant_suggested", "price_reported", "post_created", "post_cancelled",
 }
 # 화면이 보낼 수 있는 이벤트와, 각 이벤트가 가질 수 있는 속성 키
 CLIENT_EVENTS: dict[str, set[str]] = {
@@ -306,7 +346,11 @@ def _configure(conn: psycopg.Connection) -> None:
     conn.commit()
 
 
-def create_app(database_url: str | None = None) -> FastAPI:
+def create_app(database_url: str | None = None, demo_refresh: bool | None = None) -> FastAPI:
+    """demo_refresh: 하루에 한 번 데모 모집글을 새로 채운다 (기본: 환경 변수 DEMO_REFRESH=1일 때만)."""
+    if demo_refresh is None:
+        demo_refresh = os.environ.get("DEMO_REFRESH") == "1"
+    demo_day: dict = {"value": None}  # 이 프로세스가 마지막으로 갱신을 확인한 날 (요청마다 DB를 보지 않게)
     url = database_url or os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL)
 
     @asynccontextmanager
@@ -383,6 +427,12 @@ def create_app(database_url: str | None = None) -> FastAPI:
         offset: int = Query(0, ge=0),
         authorization: str | None = Header(None),
     ):
+        if demo_refresh:
+            today = datetime.now(KST).date()
+            if demo_day["value"] != today:
+                refresh_demo(conn, today)
+                conn.commit()
+                demo_day["value"] = today
         me = _optional_user(conn, authorization)
         where, params = ["NOT " + BLOCKED_HOST], [me, me]
         if status:
@@ -568,15 +618,65 @@ def create_app(database_url: str | None = None) -> FastAPI:
         """학교 인증 전 단계의 익명 계정. 이메일 등 개인정보는 받지 않는다."""
         token = secrets.token_urlsafe(32)
         user = conn.execute(
-            """INSERT INTO users (nickname, emoji, department) VALUES (%s, '🙂', %s)
+            """INSERT INTO users (nickname, emoji, department, school) VALUES (%s, '🙂', %s, %s)
                RETURNING id::text AS id, nickname""",
-            [body.nickname.strip(), (body.department or "").strip() or None],
+            [body.nickname, body.department or None, body.school],
         ).fetchone()
         conn.execute("INSERT INTO sessions (token_hash, user_id) VALUES (%s, %s)",
                      [_hash_token(token), user["id"]])
         log_event(conn, "guest_created", user["id"])
         conn.commit()
         return {"user_id": user["id"], "nickname": user["nickname"], "token": token}
+
+    @app.post("/api/posts", response_model=Post, status_code=201,
+              responses={401: {}, 409: {"description": "too_many_open"}})
+    def create_post(body: PostIn, conn: psycopg.Connection = Depends(get_conn),
+                    authorization: str | None = Header(None)):
+        """모집글을 올린다. 올린 사람도 참여자 한 명이다."""
+        me = require_user(conn, authorization)
+        # 사용자 행을 잠가, 같은 사람이 동시에 여러 번 보내도 개수 제한을 넘지 않게 한다
+        conn.execute("SELECT 1 FROM users WHERE id = %s FOR UPDATE", [me])
+        n = conn.execute("SELECT count(*) AS n FROM posts WHERE host_id = %s AND status IN ('open', 'full') "
+                         "AND meet_at > now()", [me]).fetchone()["n"]
+        if n >= MAX_OPEN_POSTS:
+            raise _error(409, "too_many_open", f"모집 중인 글은 {MAX_OPEN_POSTS}개까지 올릴 수 있어요")
+        pid = conn.execute(
+            """INSERT INTO posts (host_id, title, description, place_text, meet_at, capacity, match_type)
+               VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+            [me, body.title, body.description or None, body.place, body.meet_at, body.capacity,
+             "one_to_one" if body.capacity == 2 else "group"]).fetchone()["id"]
+        conn.execute("INSERT INTO participants (post_id, user_id) VALUES (%s, %s)", [pid, me])
+        log_event(conn, "post_created", me, pid, {"capacity": body.capacity})
+        row = conn.execute(POST_SELECT + " WHERE p.id = %s", [me, pid]).fetchone()
+        conn.commit()
+        return _post(row)
+
+    @app.delete("/api/posts/{post_id}", status_code=204,
+                responses={401: {}, 403: {}, 404: {}, 409: {"description": "closed / past"}})
+    def cancel_post(post_id: int, conn: psycopg.Connection = Depends(get_conn),
+                    authorization: str | None = Header(None)):
+        """올린 사람이 모집을 취소한다. 지우지 않고 cancelled로 남기고, 예치 기록은 반환 처리한다.
+        확정했거나 시각이 지난 약속은 취소할 수 없다. 이미 취소한 글이면 그대로 204."""
+        me = require_user(conn, authorization)
+        post = conn.execute("""SELECT host_id::text AS host, status, meet_at <= now() AS is_past
+                               FROM posts WHERE id = %s FOR UPDATE""", [post_id]).fetchone()
+        if post is None:
+            raise _error(404, "not_found", "모집글을 찾을 수 없습니다")
+        if post["host"] != me:
+            raise _error(403, "not_host", "올린 사람만 취소할 수 있어요")
+        if post["status"] == "cancelled":
+            return Response(status_code=204)
+        if post["status"] == "closed":
+            raise _error(409, "closed", "이미 확정한 약속은 취소할 수 없어요")
+        if post["is_past"]:
+            raise _error(409, "past", "이미 지난 약속입니다")
+        conn.execute("UPDATE posts SET status = 'cancelled' WHERE id = %s", [post_id])
+        conn.execute("UPDATE appointments SET status = 'cancelled' WHERE post_id = %s", [post_id])
+        conn.execute("UPDATE deposits SET status = 'returned', returned_at = now() "
+                     "WHERE post_id = %s AND status = 'held'", [post_id])
+        log_event(conn, "post_cancelled", me, post_id)
+        conn.commit()
+        return Response(status_code=204)
 
     @app.post("/api/posts/{post_id}/join", response_model=Post,
               responses={401: {}, 404: {}, 409: {"description": "full / already_joined / closed / past"}})
@@ -693,8 +793,36 @@ def create_app(database_url: str | None = None) -> FastAPI:
     def get_me(conn: psycopg.Connection = Depends(get_conn), authorization: str | None = Header(None)):
         me = require_user(conn, authorization)
         return conn.execute(
-            "SELECT id::text AS user_id, nickname, department, bapkg FROM users WHERE id = %s", [me]
+            "SELECT id::text AS user_id, nickname, school, verified_at IS NOT NULL AS verified, department, bapkg "
+            "FROM users WHERE id = %s", [me]
         ).fetchone()
+
+    @app.put("/api/me", response_model=Me, responses={401: {}})
+    def update_me(body: GuestIn, conn: psycopg.Connection = Depends(get_conn),
+                  authorization: str | None = Header(None)):
+        """별명·학과·학교를 바꾼다. 이미 올린 글에도 바뀐 값이 보인다."""
+        me = require_user(conn, authorization)
+        row = conn.execute(
+            """UPDATE users SET nickname = %s, department = %s, school = %s WHERE id = %s
+               RETURNING id::text AS user_id, nickname, school, verified_at IS NOT NULL AS verified, department, bapkg""",
+            [body.nickname, body.department or None, body.school, me]).fetchone()
+        conn.commit()
+        return row
+
+    @app.post("/api/feedback", status_code=201, responses={401: {}, 429: {"description": "too_many"}})
+    def send_feedback(body: FeedbackIn, conn: psycopg.Connection = Depends(get_conn),
+                      authorization: str | None = Header(None)):
+        me = require_user(conn, authorization)
+        conn.execute("SELECT 1 FROM users WHERE id = %s FOR UPDATE", [me])
+        n = conn.execute("SELECT count(*) AS n FROM feedback WHERE user_id = %s AND created_at >= "
+                         "date_trunc('day', now() AT TIME ZONE 'Asia/Seoul') AT TIME ZONE 'Asia/Seoul'",
+                         [me]).fetchone()["n"]
+        if n >= MAX_FEEDBACK_PER_DAY:
+            raise _error(429, "too_many", f"의견은 하루 {MAX_FEEDBACK_PER_DAY}번까지 보낼 수 있어요")
+        conn.execute("INSERT INTO feedback (user_id, app_version, ease, intent, good, bad) VALUES (%s, %s, %s, %s, %s, %s)",
+                     [me, app.version, body.ease, body.intent, body.good or None, body.bad or None])
+        conn.commit()
+        return {"saved": True}
 
     @app.get("/api/me/meals", response_model=list[Meal])
     def my_meals(conn: psycopg.Connection = Depends(get_conn), authorization: str | None = Header(None)):
@@ -887,6 +1015,10 @@ def create_app(database_url: str | None = None) -> FastAPI:
         if ratee == me:
             raise _error(400, "self", "자기 자신은 평가할 수 없습니다")
         _lock_post_as_participant(conn, post_id, me)
+        # 게스트 계정은 몇 개든 만들 수 있어서, 인증하지 않은 사람이 평가하면 여러 계정으로
+        # 남의 점수를 깎거나 내 점수를 올릴 수 있다. 인증한 사람만 평가한다.
+        if not conn.execute("SELECT verified_at IS NOT NULL AS ok FROM users WHERE id = %s", [me]).fetchone()["ok"]:
+            raise _error(403, "verify_required", "학교 인증을 한 사람만 평가할 수 있어요")
         is_member = conn.execute(
             "SELECT EXISTS (SELECT 1 FROM participants WHERE post_id = %s AND user_id = %s) AS ok",
             [post_id, ratee],
@@ -957,7 +1089,7 @@ POST_SELECT = """
     SELECT p.id, p.title, p.description, p.place_text, p.meet_at, p.capacity, p.joined,
            p.match_type, p.status, p.topics,
            r.id AS restaurant_id, r.name AS restaurant_name,
-           u.id::text AS host_id, u.nickname, u.emoji, u.department, u.grade, u.bapkg,
+           u.id::text AS host_id, u.nickname, u.school, u.emoji, u.department, u.grade, u.bapkg,
            EXISTS (SELECT 1 FROM participants me
                    WHERE me.post_id = p.id AND me.user_id = %s::uuid) AS joined_by_me
     FROM post_summary p
@@ -981,7 +1113,7 @@ def _post(r: dict) -> dict:
         "status": r["status"],
         "topics": r["topics"],
         "host": {
-            "id": r["host_id"], "nickname": r["nickname"], "emoji": r["emoji"],
+            "id": r["host_id"], "nickname": r["nickname"], "school": r["school"], "emoji": r["emoji"],
             "department": r["department"], "grade": r["grade"], "bapkg": r["bapkg"],
         },
         "joined_by_me": r["joined_by_me"],

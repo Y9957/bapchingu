@@ -16,6 +16,7 @@ import argparse
 import csv
 import json
 import os
+import re
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -54,6 +55,24 @@ def split_dept(dept: str) -> tuple[str, int | None]:
     name, _, grade = dept.partition(" · ")
     digits = "".join(ch for ch in grade if ch.isdigit())
     return name, int(digits) if digits else None
+
+
+# 부경대 데모 사용자는 실제 학과 이름을 지어내지 않도록 계열로만 적는다
+PKNU_DEPTS = ["공학 계열", "자연과학 계열", "인문 계열", "사회과학 계열"]
+
+
+def demo_profile(p: dict) -> tuple[str, str, int | None]:
+    """데모 호스트의 (학교, 학과, 학년). id가 짝수면 부경대, 홀수면 경성대."""
+    dept, grade = split_dept(p["dept"])
+    pid = int(p["id"])
+    if pid % 2 == 0:
+        return "부경대", PKNU_DEPTS[(pid // 2) % len(PKNU_DEPTS)], grade
+    return "경성대", dept, grade
+
+
+def demo_title(title: str) -> str:
+    """제목 앞의 '오늘'·'내일'을 뗀다. 하루가 지나면 실제 날짜와 어긋나기 때문이다."""
+    return re.sub(r"^(오늘|내일)\s+", "", title)
 
 
 def read_csv(name: str) -> list[dict]:
@@ -103,55 +122,88 @@ def load(conn: psycopg.Connection, base: date) -> None:
             [(me_id, wd, hr) for wd, hr in ME["slots"]],
         )
 
-        # 4) 데모 참여자 풀
-        guests = []
-        for i in range(1, GUEST_POOL + 1):
-            cur.execute(
-                "INSERT INTO users (nickname, emoji, is_demo, verified_at) VALUES (%s, '🙂', true, now()) RETURNING id",
-                (f"데모참여자{i}",),
-            )
-            guests.append(cur.fetchone()[0])
-
-        # 5) 호스트, 모집글, 참여자
-        for p in posts:
-            dept, grade = split_dept(p["dept"])
-            pid = int(p["id"])
-            bapkg = int(p["demoRiceBase"]) if p["demoRiceBase"] else APP_RICE_BASE[(pid - 1) % 20]
-            cur.execute(
-                """INSERT INTO users (nickname, emoji, department, grade, bapkg, is_demo, verified_at)
-                   VALUES (%s, %s, %s, %s, %s, true, now()) RETURNING id""",
-                (p["who"], p["emoji"], dept, grade, bapkg),
-            )
-            host_id = cur.fetchone()[0]
-
-            capacity, joined = int(p["max"]), int(p["joined"])
-            cur.execute(
-                """INSERT INTO posts (host_id, title, description, place_text, meet_at, capacity,
-                                      match_type, status, topics)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
-                (host_id, p["title"], p["desc"], p["place"], to_meet_at(p["date"], p["time"], base),
-                 capacity, "one_to_one" if capacity == 2 else "group",
-                 "full" if joined >= capacity else "open", json.loads(p["topics"])),
-            )
-            post_id = cur.fetchone()[0]
-
-            # 호스트도 참여자 한 명이다. 나머지 인원은 데모 참여자로 채운다.
-            members = [host_id] + guests[: max(0, joined - 1)]
-            cur.executemany(
-                "INSERT INTO participants (post_id, user_id) VALUES (%s, %s)",
-                [(post_id, u) for u in members],
-            )
-
-            # 데모 참여자는 예약금을 이미 예치한 상태로 넣는다 (실제 결제 없음, 기록만).
-            # 데모 사용자는 버튼을 누를 수 없으므로, 이렇게 해야 실제 사용자가 참여 -> 예치 -> 확정
-            # 흐름을 혼자서 끝까지 시연할 수 있다.
-            cur.execute("INSERT INTO appointments (post_id) VALUES (%s)", [post_id])
-            cur.executemany(
-                "INSERT INTO deposits (post_id, user_id, amount) VALUES (%s, %s, 3000)",
-                [(post_id, u) for u in members],
-            )
+        insert_demo_posts(cur, posts, base)
 
     conn.commit()
+
+
+def insert_demo_posts(cur: psycopg.Cursor, posts: list[dict], base: date) -> None:
+    # 4) 데모 참여자 풀
+    guests = []
+    for i in range(1, GUEST_POOL + 1):
+        cur.execute(
+            "INSERT INTO users (nickname, emoji, is_demo) VALUES (%s, '🙂', true) RETURNING id",
+            (f"데모참여자{i}",),
+        )
+        guests.append(cur.fetchone()[0])
+
+    # 5) 호스트, 모집글, 참여자
+    for p in posts:
+        school, dept, grade = demo_profile(p)
+        pid = int(p["id"])
+        bapkg = int(p["demoRiceBase"]) if p["demoRiceBase"] else APP_RICE_BASE[(pid - 1) % 20]
+        cur.execute(
+            """INSERT INTO users (nickname, school, emoji, department, grade, bapkg, is_demo)
+               VALUES (%s, %s, %s, %s, %s, %s, true) RETURNING id""",
+            (p["who"], school, p["emoji"], dept, grade, bapkg),
+        )
+        host_id = cur.fetchone()[0]
+
+        capacity, joined = int(p["max"]), int(p["joined"])
+        cur.execute(
+            """INSERT INTO posts (host_id, title, description, place_text, meet_at, capacity,
+                                  match_type, status, topics)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+            (host_id, demo_title(p["title"]), p["desc"], p["place"], to_meet_at(p["date"], p["time"], base),
+             capacity, "one_to_one" if capacity == 2 else "group",
+             "full" if joined >= capacity else "open", json.loads(p["topics"])),
+        )
+        post_id = cur.fetchone()[0]
+
+        # 호스트도 참여자 한 명이다. 나머지 인원은 데모 참여자로 채운다.
+        members = [host_id] + guests[: max(0, joined - 1)]
+        cur.executemany(
+            "INSERT INTO participants (post_id, user_id) VALUES (%s, %s)",
+            [(post_id, u) for u in members],
+        )
+
+        # 데모 참여자는 예약금을 이미 예치한 상태로 넣는다 (실제 결제 없음, 기록만).
+        # 데모 사용자는 버튼을 누를 수 없으므로, 이렇게 해야 실제 사용자가 참여 -> 예치 -> 확정
+        # 흐름을 혼자서 끝까지 시연할 수 있다.
+        cur.execute("INSERT INTO appointments (post_id) VALUES (%s)", [post_id])
+        cur.executemany(
+            "INSERT INTO deposits (post_id, user_id, amount) VALUES (%s, %s, 3000)",
+            [(post_id, u) for u in members],
+        )
+
+
+def refresh_demo(conn: psycopg.Connection, base: date) -> bool:
+    """데모 모집글을 base 날짜 기준으로 새로 채운다. 이미 채운 날이면 아무것도 하지 않고 False.
+
+    - 실제 사용자가 참여했거나 평가·차단한 데모 글과 사람은 남긴다.
+    - 맛집은 건드리지 않는다 (사람이 검토해 바꾼 가격이 시드 값으로 돌아가지 않게).
+    - 커밋은 호출하는 쪽이 한다.
+    """
+    posts = read_csv("posts.csv")
+    with conn.cursor(row_factory=psycopg.rows.tuple_row) as cur:
+        # 여러 요청이 동시에 와도 한 번만 갱신한다
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext('refresh_demo'))")
+        cur.execute("SELECT 1 FROM demo_state WHERE refreshed_on >= %s", [base])
+        if cur.fetchone():
+            return False
+        cur.execute("""DELETE FROM posts p USING users h
+                       WHERE h.id = p.host_id AND h.is_demo AND NOT EXISTS (
+                         SELECT 1 FROM participants pa JOIN users u ON u.id = pa.user_id
+                         WHERE pa.post_id = p.id AND NOT u.is_demo)""")
+        cur.execute("""DELETE FROM users u WHERE u.is_demo
+                         AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.host_id = u.id)
+                         AND NOT EXISTS (SELECT 1 FROM participants pa WHERE pa.user_id = u.id)
+                         AND NOT EXISTS (SELECT 1 FROM ratings r WHERE u.id IN (r.rater_id, r.ratee_id))
+                         AND NOT EXISTS (SELECT 1 FROM blocks b WHERE u.id IN (b.user_id, b.blocked_id))""")
+        insert_demo_posts(cur, posts, base)
+        cur.execute("""INSERT INTO demo_state (refreshed_on) VALUES (%s)
+                       ON CONFLICT (id) DO UPDATE SET refreshed_on = EXCLUDED.refreshed_on""", [base])
+    return True
 
 
 def main() -> None:
