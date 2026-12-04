@@ -18,6 +18,7 @@
     POST /api/posts/{post_id}/confirm               모두 예치하면 약속 확정
     POST /api/posts/{post_id}/complete              식사 완료 확인 (확정된 약속만) -> 예약금 반환
     POST /api/posts/{post_id}/ratings               함께 식사한 사람 평가
+    DELETE /api/me                                  내 계정과 기록 삭제
     POST /api/me/verify                             학교 구글 계정 확인
     POST /api/events                                화면 이벤트 기록 (정해진 이름만)
 
@@ -44,7 +45,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from pydantic import AwareDatetime, BaseModel, Field, field_validator
 
-from api import limits, school
+from api import account, limits, school
 from scripts.load_seed import KST, refresh_demo
 from pipeline.normalize import norm_name  # 맛집 이름 비교 규칙을 수집 파이프라인과 같게 쓴다
 
@@ -833,6 +834,19 @@ def create_app(database_url: str | None = None, demo_refresh: bool | None = None
             [body.nickname, body.department or None, body.school, me]).fetchone()
         conn.commit()
         return row
+
+    @app.delete("/api/me", status_code=204, responses={401: {}, 409: {"description": "confirmed_meeting / busy"}})
+    def delete_me(conn: psycopg.Connection = Depends(get_conn), authorization: str | None = Header(None)):
+        """내 계정과 기록을 지운다. 확정한 약속이 남아 있으면 그 약속이 지난 뒤에 지울 수 있다."""
+        me = require_user(conn, authorization)
+        try:
+            account.delete(conn, me)
+        except account.ConfirmedMeeting:
+            raise _error(409, "confirmed_meeting", "확정한 약속이 남아 있어요. 약속 시각이 지난 뒤에 지울 수 있어요")
+        except account.Busy:
+            raise _error(409, "busy", "다른 처리와 겹쳤어요. 다시 시도해 주세요")
+        conn.commit()
+        return Response(status_code=204)
 
     @app.get("/api/verify/config", response_model=VerifyConfig)
     def verify_config():
