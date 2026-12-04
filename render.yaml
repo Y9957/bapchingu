@@ -16,6 +16,8 @@ services:
         value: 3.12.7
       - key: DATABASE_URL
         sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
       - key: DEMO_REFRESH
         value: "1"
       - key: RATE_LIMIT

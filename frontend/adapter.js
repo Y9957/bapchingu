@@ -88,6 +88,7 @@
       joinedByMe: !!p.joined_by_me,
       hostId: p.host.id, // 차단은 이 id로 한다
       school: p.host.school || null,
+      verified: !!p.host.verified, // 학교 구글 계정을 확인한 사람
       mine: !!myId && p.host.id === myId,
     };
   }

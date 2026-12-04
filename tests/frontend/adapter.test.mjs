@@ -113,6 +113,9 @@ test('toAppPost: 내가 올린 글이면 mine, 학교는 학과 앞에 보인다
   assert.equal(A.toAppPost(raw, NOW, 'u2').mine, false);
   assert.equal(A.toAppPost(raw, NOW).mine, false);
   assert.equal(A.toAppPost(raw, NOW).school, '부경대');
+  assert.equal(A.toAppPost(raw, NOW).verified, false);
+  raw.host.verified = true;
+  assert.equal(A.toAppPost(raw, NOW).verified, true);
   assert.equal(A.toAppPost(raw, NOW).dept, '부경대 · 사회복지학과 · 3학년');
 });
 

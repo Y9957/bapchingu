@@ -37,7 +37,7 @@ def test_post_shape_and_no_private_fields(client):
     assert set(p) == {"id", "title", "description", "place", "restaurant", "meet_at", "capacity",
                       "joined", "match_type", "status", "topics", "host", "joined_by_me"}
     assert p["joined_by_me"] is False  # 토큰 없이 조회하면 항상 false
-    assert set(p["host"]) == {"id", "nickname", "school", "emoji", "department", "grade", "bapkg"}
+    assert set(p["host"]) == {"id", "nickname", "school", "verified", "emoji", "department", "grade", "bapkg"}
     assert "email" not in p["host"]
 
 

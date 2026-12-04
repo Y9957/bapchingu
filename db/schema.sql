@@ -30,7 +30,7 @@ CREATE TABLE users (
   id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   email        TEXT UNIQUE,                 -- 학교 이메일 (데모 사용자는 NULL)
   nickname     TEXT NOT NULL,
-  -- 본인이 고른 학교. 인증이 아니다 (NULL: 고르지 않음)
+  -- 인증 전에는 본인이 고른 값, 인증하면 구글 계정의 학교로 바뀌고 고정된다 (NULL: 고르지 않음)
   school       TEXT CHECK (school IN ('경성대', '부경대')),
   emoji        TEXT,
   department   TEXT,
@@ -38,6 +38,7 @@ CREATE TABLE users (
   bapkg        SMALLINT NOT NULL DEFAULT 50 CHECK (bapkg BETWEEN 0 AND 100),
   is_demo      BOOLEAN NOT NULL DEFAULT false,
   verified_at  TIMESTAMPTZ,                 -- NULL이면 학교 인증 전
+  verified_hash TEXT UNIQUE,                -- 학교 구글 계정 번호의 해시 (한 계정이 한 사람만 인증)
   created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 

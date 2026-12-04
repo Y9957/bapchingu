@@ -18,6 +18,7 @@
     POST /api/posts/{post_id}/confirm               모두 예치하면 약속 확정
     POST /api/posts/{post_id}/complete              식사 완료 확인 (확정된 약속만) -> 예약금 반환
     POST /api/posts/{post_id}/ratings               함께 식사한 사람 평가
+    POST /api/me/verify                             학교 구글 계정 확인
     POST /api/events                                화면 이벤트 기록 (정해진 이름만)
 
 이벤트 로깅 (4단계):
@@ -43,7 +44,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from pydantic import AwareDatetime, BaseModel, Field, field_validator
 
-from api import limits
+from api import limits, school
 from scripts.load_seed import KST, refresh_demo
 from pipeline.normalize import norm_name  # 맛집 이름 비교 규칙을 수집 파이프라인과 같게 쓴다
 
@@ -59,7 +60,8 @@ PostStatus = Literal["open", "full", "closed", "cancelled"]
 class Host(BaseModel):
     id: str
     nickname: str
-    school: str | None             # 본인이 고른 값 (인증 아님)
+    school: str | None             # verified가 false면 본인이 고른 값 (인증 아님)
+    verified: bool                 # 학교 구글 계정을 확인했는가
     emoji: str | None
     department: str | None
     grade: int | None
@@ -221,9 +223,18 @@ class Me(BaseModel):
     user_id: str
     nickname: str
     school: str | None
-    verified: bool                 # 학교 인증을 했는가 (평가할 수 있는가). school은 본인이 고른 값이라 따로다
+    verified: bool                 # 학교 구글 계정을 확인했는가 (평가할 수 있는가)
     department: str | None
     bapkg: int
+
+
+class VerifyIn(BaseModel):
+    credential: str = Field(min_length=1, max_length=4096)
+    switch: bool = False            # 이 구글 계정으로 전에 인증한 사람으로 이 브라우저를 바꾼다
+
+
+class VerifyConfig(BaseModel):
+    google_client_id: str | None    # 비밀 값이 아니다. null이면 인증 기능이 꺼져 있다
 
 
 class MealMember(BaseModel):
@@ -296,6 +307,7 @@ SERVER_EVENTS = {
     "guest_created", "post_joined", "user_blocked", "user_unblocked",
     "deposit_held", "meeting_confirmed", "meal_completed", "rating_submitted",
     "restaurant_suggested", "price_reported", "post_created", "post_cancelled",
+    "school_verified",
 }
 # 화면이 보낼 수 있는 이벤트와, 각 이벤트가 가질 수 있는 속성 키
 CLIENT_EVENTS: dict[str, set[str]] = {
@@ -348,12 +360,15 @@ def _configure(conn: psycopg.Connection) -> None:
 
 
 def create_app(database_url: str | None = None, demo_refresh: bool | None = None,
-               rate_limit: bool | None = None) -> FastAPI:
+               rate_limit: bool | None = None,
+               google: school.GoogleVerifier | None = None) -> FastAPI:
     """demo_refresh: 하루에 한 번 데모 모집글을 새로 채운다 (기본: 환경 변수 DEMO_REFRESH=1일 때만)."""
     if demo_refresh is None:
         demo_refresh = os.environ.get("DEMO_REFRESH") == "1"
     if rate_limit is None:
         rate_limit = os.environ.get("RATE_LIMIT") == "1"
+    if google is None and os.environ.get("GOOGLE_CLIENT_ID"):
+        google = school.GoogleVerifier(os.environ["GOOGLE_CLIENT_ID"].strip())
     demo_day: dict = {"value": None}  # 이 프로세스가 마지막으로 갱신을 확인한 날 (요청마다 DB를 보지 않게)
     url = database_url or os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL)
 
@@ -812,9 +827,53 @@ def create_app(database_url: str | None = None, demo_refresh: bool | None = None
         """별명·학과·학교를 바꾼다. 이미 올린 글에도 바뀐 값이 보인다."""
         me = require_user(conn, authorization)
         row = conn.execute(
-            """UPDATE users SET nickname = %s, department = %s, school = %s WHERE id = %s
+            """UPDATE users SET nickname = %s, department = %s,
+                      school = CASE WHEN verified_at IS NULL THEN %s ELSE school END WHERE id = %s
                RETURNING id::text AS user_id, nickname, school, verified_at IS NOT NULL AS verified, department, bapkg""",
             [body.nickname, body.department or None, body.school, me]).fetchone()
+        conn.commit()
+        return row
+
+    @app.get("/api/verify/config", response_model=VerifyConfig)
+    def verify_config():
+        return {"google_client_id": google.client_id if google else None}
+
+    @app.post("/api/me/verify", response_model=Me, responses={
+        401: {"description": "invalid_credential"}, 403: {"description": "not_school_account"},
+        409: {"description": "account_in_use / already_verified"}, 503: {"description": "not_configured / google_unavailable"}})
+    def verify_school(body: VerifyIn, conn: psycopg.Connection = Depends(get_conn),
+                      authorization: str | None = Header(None)):
+        if google is None:
+            raise _error(503, "not_configured", "학교 인증이 아직 준비 중이에요")
+        me = require_user(conn, authorization)
+        token = authorization.partition(" ")[2]
+        try:
+            account = google.verify(body.credential, token)
+        except school.KeysUnavailable:
+            raise _error(503, "google_unavailable", "구글에 연결하지 못했어요. 잠시 후 다시 시도해 주세요")
+        except school.NotSchoolAccount:
+            raise _error(403, "not_school_account", "경성대(@ks.ac.kr)나 부경대(@pukyong.ac.kr) 구글 계정으로 로그인해 주세요")
+        except school.InvalidToken:
+            raise _error(401, "invalid_credential", "구글 로그인을 확인하지 못했어요. 다시 시도해 주세요")
+        mine = conn.execute("SELECT verified_hash FROM users WHERE id = %s FOR UPDATE", [me]).fetchone()["verified_hash"]
+        if mine is not None and mine != account.account_hash:
+            raise _error(409, "already_verified", "이미 다른 학교 계정으로 인증했어요")
+        user = me
+        if mine is None:
+            try:
+                with conn.transaction():
+                    conn.execute("UPDATE users SET verified_at = now(), verified_hash = %s, school = %s WHERE id = %s",
+                                 [account.account_hash, account.school, me])
+                log_event(conn, "school_verified", me)
+            except psycopg.errors.UniqueViolation:
+                if not body.switch:
+                    raise _error(409, "account_in_use", "이 학교 계정으로 이미 인증한 사람이 있어요")
+                user = conn.execute("SELECT id::text AS id FROM users WHERE verified_hash = %s",
+                                    [account.account_hash]).fetchone()["id"]
+                conn.execute("UPDATE sessions SET user_id = %s WHERE token_hash = %s", [user, _hash_token(token)])
+        row = conn.execute(
+            "SELECT id::text AS user_id, nickname, school, verified_at IS NOT NULL AS verified, department, bapkg "
+            "FROM users WHERE id = %s", [user]).fetchone()
         conn.commit()
         return row
 
@@ -1098,7 +1157,7 @@ POST_SELECT = """
     SELECT p.id, p.title, p.description, p.place_text, p.meet_at, p.capacity, p.joined,
            p.match_type, p.status, p.topics,
            r.id AS restaurant_id, r.name AS restaurant_name,
-           u.id::text AS host_id, u.nickname, u.school, u.emoji, u.department, u.grade, u.bapkg,
+           u.id::text AS host_id, u.nickname, u.school, u.verified_at IS NOT NULL AS verified, u.emoji, u.department, u.grade, u.bapkg,
            EXISTS (SELECT 1 FROM participants me
                    WHERE me.post_id = p.id AND me.user_id = %s::uuid) AS joined_by_me
     FROM post_summary p
@@ -1122,7 +1181,7 @@ def _post(r: dict) -> dict:
         "status": r["status"],
         "topics": r["topics"],
         "host": {
-            "id": r["host_id"], "nickname": r["nickname"], "school": r["school"], "emoji": r["emoji"],
+            "id": r["host_id"], "nickname": r["nickname"], "school": r["school"], "verified": r["verified"], "emoji": r["emoji"],
             "department": r["department"], "grade": r["grade"], "bapkg": r["bapkg"],
         },
         "joined_by_me": r["joined_by_me"],

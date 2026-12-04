@@ -2,8 +2,7 @@
 
     DATABASE_URL=... python scripts/init_db.py
 
-- users 테이블이 이미 있으면 아무것도 하지 않는다. 다시 배포해도 사용자 데이터는 그대로다.
-- 테이블 구조가 바뀌는 배포는 여기서 처리하지 않는다. 그때는 ALTER 문을 따로 실행해야 한다.
+- users 테이블이 이미 있으면 빠진 열만 더한다 (MIGRATIONS). 다시 배포해도 사용자 데이터는 그대로다.
 """
 import os
 import sys
@@ -16,6 +15,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from scripts.load_seed import KST, load  # noqa: E402
+
+
+# 이미 있는 DB에 빠진 것을 더한다. 여러 번 실행해도 같고, 데이터를 지우지 않는 문장만 넣는다.
+MIGRATIONS = ["ALTER TABLE users ADD COLUMN IF NOT EXISTS verified_hash TEXT UNIQUE"]
 
 
 def check_url(url: str) -> None:
@@ -32,6 +35,8 @@ def init(url: str) -> bool:
         # 서버 두 개가 동시에 켜져도 한 번만 만든다 (연결이 끝나면 풀린다)
         lock.execute("SELECT pg_advisory_lock(hashtext('init_db'))")
         if lock.execute("SELECT to_regclass('public.users')").fetchone()[0] is not None:
+            for statement in MIGRATIONS:
+                lock.execute(statement)
             return False
         with psycopg.connect(url, connect_timeout=30) as conn:
             # 맨 끝의 COMMIT을 빼서 테이블과 데모 데이터를 한 트랜잭션으로 넣는다.
