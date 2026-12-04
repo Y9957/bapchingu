@@ -54,7 +54,7 @@ def auth(g):
 def cred(g, sub="1001", key=KEY, alg="RS256", drop=(), **over):
     claims = {"iss": "https://accounts.google.com", "aud": CID, "sub": sub, "iat": int(time.time()),
               "exp": int(time.time()) + 600, "nonce": school.nonce_for(g["token"]),
-              "hd": "ks.ac.kr", "email": "a@ks.ac.kr", "email_verified": True, **over}
+              "hd": "kyungsung.ac.kr", "email": "a@kyungsung.ac.kr", "email_verified": True, **over}
     return jwt.encode({k: v for k, v in claims.items() if k not in drop}, key, algorithm=alg)
 
 
@@ -62,7 +62,7 @@ def verify(c, g, credential, **kw):
     return c.post("/api/me/verify", json={"credential": credential, **kw}, headers=auth(g))
 
 
-@pytest.mark.parametrize("hd,name", [("ks.ac.kr", "경성대"), ("pukyong.ac.kr", "부경대")])
+@pytest.mark.parametrize("hd,name", [("kyungsung.ac.kr", "경성대"), ("pukyong.ac.kr", "부경대")])
 def test_school_comes_from_google_not_from_the_screen(app_client, conn, hd, name):
     g = guest(app_client, school="경성대")
     r = verify(app_client, g, cred(g, sub="s-" + hd, hd=hd))
@@ -89,7 +89,7 @@ def test_unsigned_and_garbage_tokens_are_refused(app_client):
 
 
 @pytest.mark.parametrize("over", [
-    {"drop": ("hd",)}, {"hd": "gmail.com"}, {"hd": "ks.ac.kr.evil.com"}, {"hd": "pknu.ac.kr"},
+    {"drop": ("hd",)}, {"hd": "gmail.com"}, {"hd": "kyungsung.ac.kr.evil.com"}, {"hd": "pknu.ac.kr"}, {"hd": "ks.ac.kr"},
     {"email_verified": False}, {"drop": ("email_verified",)},
 ])
 def test_only_school_accounts(app_client, over):

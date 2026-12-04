@@ -852,7 +852,7 @@ def create_app(database_url: str | None = None, demo_refresh: bool | None = None
         except school.KeysUnavailable:
             raise _error(503, "google_unavailable", "구글에 연결하지 못했어요. 잠시 후 다시 시도해 주세요")
         except school.NotSchoolAccount:
-            raise _error(403, "not_school_account", "경성대(@ks.ac.kr)나 부경대(@pukyong.ac.kr) 구글 계정으로 로그인해 주세요")
+            raise _error(403, "not_school_account", "경성대(@kyungsung.ac.kr)나 부경대(@pukyong.ac.kr) 구글 계정으로 로그인해 주세요")
         except school.InvalidToken:
             raise _error(401, "invalid_credential", "구글 로그인을 확인하지 못했어요. 다시 시도해 주세요")
         mine = conn.execute("SELECT verified_hash FROM users WHERE id = %s FOR UPDATE", [me]).fetchone()["verified_hash"]

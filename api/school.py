@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 import jwt
 
-SCHOOL_DOMAINS = {"ks.ac.kr": "경성대", "pukyong.ac.kr": "부경대"}
+SCHOOL_DOMAINS = {"kyungsung.ac.kr": "경성대", "pukyong.ac.kr": "부경대"}
 ISSUERS = ("https://accounts.google.com", "accounts.google.com")
 CERTS_URL = "https://www.googleapis.com/oauth2/v3/certs"
 
