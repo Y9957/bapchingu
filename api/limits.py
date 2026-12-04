@@ -1,7 +1,8 @@
 """공개 배포용 요청 제한. RATE_LIMIT=1일 때만 켠다.
 
-- 접속 주소(IP)별 제한과 서버 전체 제한을 함께 둔다. 프록시 뒤에서 받는 X-Forwarded-For는 보내는 쪽이
-  꾸밀 수 있어서 IP별 제한만으로는 부족하다. 꾸며도 서버 전체 제한은 넘지 못한다.
+- 접속 주소(IP)별 제한과 서버 전체 제한을 함께 둔다. X-Forwarded-For는 보내는 쪽이 꾸밀 수 있어서
+  Render 앞단(Cloudflare)이 붙이는 CF-Connecting-IP를 먼저 쓴다. 이 값을 꾸며 보내면 앞단이 403으로 거절한다.
+  앞단이 없는 환경에서는 꾸밀 수 있으므로 서버 전체 제한을 함께 둔다.
 - 같은 와이파이를 쓰는 학생들은 IP가 같으므로 IP별 제한은 넉넉하게 둔다.
 - 기록은 메모리에만 있고 저장하지 않는다. 서버가 다시 시작되면 사라지므로, 정확한 차단이 아니라 폭주를 막는 용도다.
 """
@@ -70,8 +71,9 @@ class Limiter:
 
 
 def client_ip(request: Request) -> str:
+    edge = request.headers.get("cf-connecting-ip", "").strip()
     forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    return (forwarded or (request.client.host if request.client else "unknown"))[:64]
+    return (edge or forwarded or (request.client.host if request.client else "unknown"))[:64]
 
 
 def _refuse(status: int, code: str, message: str) -> JSONResponse:

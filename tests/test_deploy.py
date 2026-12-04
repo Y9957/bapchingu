@@ -90,6 +90,14 @@ def test_guest_creation_is_limited_and_reading_is_not(limited, conn):
     conn.commit()
 
 
+def test_edge_address_wins_over_faked_forwarded_for(limited):
+    def hit(i, edge):
+        return limited.post("/api/feedback", json={}, headers={"X-Forwarded-For": f"9.9.9.{i}", "CF-Connecting-IP": edge}).status_code
+    n = limits.RULES["write"][1]
+    assert 429 not in {hit(i, "1.1.1.1") for i in range(n)}
+    assert hit(200, "1.1.1.1") == 429 and hit(200, "2.2.2.2") != 429
+
+
 def test_large_or_unknown_length_body_is_refused(limited):
     assert limited.post("/api/feedback", content=b"x" * (limits.MAX_BODY + 1)).status_code == 413
     assert limited.post("/api/feedback", content=iter([b"{}"])).status_code == 411
@@ -162,6 +170,13 @@ def test_schema_refuses_to_drop_real_users(empty_db):
         c.execute(schema)
         c.commit()
         assert c.execute("SELECT count(*) FROM users").fetchone()[0] == 0
+
+
+def test_demo_posts_do_not_promise_chat(empty_db):
+    init_db.init(empty_db)
+    with psycopg.connect(empty_db) as c:
+        assert c.execute("SELECT count(*) FROM posts WHERE description LIKE '%채팅%'").fetchone()[0] == 0
+        assert c.execute("SELECT count(*) FROM posts WHERE description = '메뉴는 만나서 함께 정해요.'").fetchone()[0] == 60
 
 
 # --- 오래된 기록 삭제 -----------------------------------------------------------------------

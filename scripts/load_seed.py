@@ -75,6 +75,12 @@ def demo_title(title: str) -> str:
     return re.sub(r"^(오늘|내일)\s+", "", title)
 
 
+def demo_desc(desc: str) -> str:
+    """프로토타입 글에 반복된 채팅 안내를 바꾼다. 채팅 기능이 없기 때문이다."""
+    return re.sub(r"메뉴와 정확한 장소는 채팅에서 함께 정해요\.(\s*메뉴와 정확한 장소는 채팅에서 함께 정해요\.)*",
+                  "메뉴는 만나서 함께 정해요.", desc)
+
+
 def read_csv(name: str) -> list[dict]:
     with open(ROOT / "seed" / name, encoding="utf-8") as f:
         return list(csv.DictReader(f))
@@ -154,7 +160,7 @@ def insert_demo_posts(cur: psycopg.Cursor, posts: list[dict], base: date) -> Non
             """INSERT INTO posts (host_id, title, description, place_text, meet_at, capacity,
                                   match_type, status, topics)
                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
-            (host_id, demo_title(p["title"]), p["desc"], p["place"], to_meet_at(p["date"], p["time"], base),
+            (host_id, demo_title(p["title"]), demo_desc(p["desc"]), p["place"], to_meet_at(p["date"], p["time"], base),
              capacity, "one_to_one" if capacity == 2 else "group",
              "full" if joined >= capacity else "open", json.loads(p["topics"])),
         )
