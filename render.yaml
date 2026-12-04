@@ -1,0 +1,22 @@
+# Render 설정 (Blueprint). 비밀 값은 여기에 적지 않고 Render 화면에서 넣는다.
+services:
+  - type: web
+    name: bapchingu
+    runtime: python
+    plan: free
+    region: singapore
+    branch: main
+    buildCommand: pip install -r requirements.txt
+    startCommand: python scripts/init_db.py && uvicorn api.main:app --host 0.0.0.0 --port $PORT
+    # DB를 부르지 않는 파일로 확인한다. /api/health를 쓰면 확인할 때마다 DB가 깨어 무료 사용 시간을 쓴다.
+    healthCheckPath: /adapter.js
+    autoDeployTrigger: checksPass
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: DATABASE_URL
+        sync: false
+      - key: DEMO_REFRESH
+        value: "1"
+      - key: RATE_LIMIT
+        value: "1"

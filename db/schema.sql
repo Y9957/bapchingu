@@ -1,6 +1,21 @@
 -- 밥친구 서비스 DB 스키마 (PostgreSQL 16)
 -- 외래키가 가리키는 테이블이 먼저 만들어지도록 순서를 맞췄다.
 -- 다시 실행해도 되도록 맨 위에서 전부 지운다. (개발용)
+-- 실제 사용자가 한 명이라도 있으면 멈춘다. 개발 DB를 일부러 지우고 다시 만들려면:
+--   psql ... -c "SET bap.allow_reset = 'on'" -f db/schema.sql
+-- 트랜잭션으로 묶어서, psql이 오류 뒤에 다음 문장을 계속 보내도 아무것도 지워지지 않는다.
+BEGIN;
+DO $$
+DECLARE
+  has_people BOOLEAN := false;
+BEGIN
+  IF to_regclass('public.users') IS NOT NULL THEN
+    EXECUTE 'SELECT EXISTS (SELECT 1 FROM public.users WHERE NOT is_demo)' INTO has_people;
+  END IF;
+  IF has_people AND coalesce(current_setting('bap.allow_reset', true), '') <> 'on' THEN
+    RAISE EXCEPTION '실제 사용자가 있는 DB입니다. 지우지 않고 멈춥니다';
+  END IF;
+END $$;
 
 DROP TABLE IF EXISTS demo_state, restaurant_reports, collection_runs, events, feedback, restaurant_votes, saved_friends, reports, blocks,
   ratings, messages, deposits, appointments, participants, posts, free_slots, restaurants, sessions, users CASCADE;
@@ -286,3 +301,5 @@ CREATE TABLE collection_runs (
   missing      INTEGER NOT NULL DEFAULT 0,   -- 연결된 활성 맛집 중 이번 검색에 없던 곳
   error        TEXT
 );
+
+COMMIT;

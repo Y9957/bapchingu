@@ -43,6 +43,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from pydantic import AwareDatetime, BaseModel, Field, field_validator
 
+from api import limits
 from scripts.load_seed import KST, refresh_demo
 from pipeline.normalize import norm_name  # 맛집 이름 비교 규칙을 수집 파이프라인과 같게 쓴다
 
@@ -346,10 +347,13 @@ def _configure(conn: psycopg.Connection) -> None:
     conn.commit()
 
 
-def create_app(database_url: str | None = None, demo_refresh: bool | None = None) -> FastAPI:
+def create_app(database_url: str | None = None, demo_refresh: bool | None = None,
+               rate_limit: bool | None = None) -> FastAPI:
     """demo_refresh: 하루에 한 번 데모 모집글을 새로 채운다 (기본: 환경 변수 DEMO_REFRESH=1일 때만)."""
     if demo_refresh is None:
         demo_refresh = os.environ.get("DEMO_REFRESH") == "1"
+    if rate_limit is None:
+        rate_limit = os.environ.get("RATE_LIMIT") == "1"
     demo_day: dict = {"value": None}  # 이 프로세스가 마지막으로 갱신을 확인한 날 (요청마다 DB를 보지 않게)
     url = database_url or os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL)
 
@@ -372,6 +376,9 @@ def create_app(database_url: str | None = None, demo_refresh: bool | None = None
             pool.close()
 
     app = FastAPI(title="밥친구 API", version="0.4.0", lifespan=lifespan)
+
+    if rate_limit:
+        limits.install(app)
 
     @app.middleware("http")
     async def remember_visitor(request: Request, call_next):
@@ -431,6 +438,8 @@ def create_app(database_url: str | None = None, demo_refresh: bool | None = None
             today = datetime.now(KST).date()
             if demo_day["value"] != today:
                 refresh_demo(conn, today)
+                # 이용 기록은 90일만 둔다 (개인정보 최소화, 무료 DB 용량)
+                conn.execute("DELETE FROM events WHERE occurred_at < now() - interval '90 days'")
                 conn.commit()
                 demo_day["value"] = today
         me = _optional_user(conn, authorization)
